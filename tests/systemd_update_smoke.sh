@@ -96,7 +96,9 @@ time.sleep(300)
 PY
 cat > scripts/maintenance.py <<'PY'
 import argparse
+from pathlib import Path
 import sqlite3
+import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument('action')
@@ -106,6 +108,9 @@ parser.add_argument('--env-file')
 args = parser.parse_args()
 with sqlite3.connect(args.database) as db:
     assert db.execute('PRAGMA quick_check').fetchone() == ('ok',)
+if args.action == 'trial' and Path('slow-prepare').exists():
+    Path(args.database).with_name('preparing.marker').touch()
+    time.sleep(90)
 PY
 printf 'def test_fixture():\n    assert True\n' > tests/test_fixture.py
 printf "VERSION = '0.0.1'\n" > voicebot/version.py
@@ -183,6 +188,28 @@ ctl status | grep -F "Работает: $good"
 test "$good" = "$(<"$runtime/current/REVISION")"
 test "$pid" != "$(systemctl show --property=MainPID --value unbazarbot.service)"
 
+# Interrupt the executor's cgroup during preparation and check reconciliation.
+good_pid=$(systemctl show --property=MainPID --value unbazarbot.service)
+as_bot touch "$runtime/upstream/slow-prepare"
+as_bot git -C "$runtime/upstream" add slow-prepare
+interrupted=$(new_release 'Прерывание подготовки')
+printf 'да\n' | ctl update > "$runtime/interrupted.out" &
+waiting_cli=$!
+for _ in {1..120}; do
+    if test -f "$runtime/preparing.marker"; then break; fi
+    sleep 1
+done
+test -f "$runtime/preparing.marker"
+systemctl restart unbazarbot-update.service
+wait "$waiting_cli" || true
+for _ in {1..25}; do
+    if test -S /run/unbazarbot-update/control.sock         && ctl status | grep -F 'Исполнитель был прерван'; then break; fi
+    sleep 1
+done
+ctl status | grep -F 'Исполнитель был прерван'
+test "$good_pid" = "$(systemctl show --property=MainPID --value unbazarbot.service)"
+as_bot git -C "$runtime/upstream" rm -q slow-prepare
+
 # An unreadable-as-private tariff marker fails after SQLite backup, before start.
 before=$(new_release 'Сбой перед запуском')
 as_bot touch "$runtime/routerai-prices.json.paused"
@@ -217,7 +244,7 @@ for _ in {1..20}; do
 done
 ctl history | grep -F "$after"
 
-as_bot "$controller/venv/bin/python" - "$runtime" "$good" "$before" "$after" <<'PY'
+as_bot "$controller/venv/bin/python" - "$runtime" "$good" "$interrupted" "$before" "$after" <<'PY'
 from pathlib import Path
 import sqlite3
 import sys
@@ -228,8 +255,11 @@ with sqlite3.connect('/var/lib/unbazarbot-update/operations.sqlite3') as db:
         SELECT revision, phase, backup, database_backup, start_attempted
         FROM operations ORDER BY accepted''').fetchall()
 assert [(r[0], r[1], r[3], r[4]) for r in results] == [
-    (sys.argv[2], 'succeeded', 1, 1), (sys.argv[3], 'failed', 1, 0), (sys.argv[4], 'recovery', 1, 1)]
-for _, _, backup, _, _ in results:
+    (sys.argv[2], 'succeeded', 1, 1), (sys.argv[3], 'failed', 0, 0),
+    (sys.argv[4], 'failed', 1, 0), (sys.argv[5], 'recovery', 1, 1)]
+for _, _, backup, database_backup, _ in results:
+    if not database_backup:
+        continue
     with sqlite3.connect(Path(backup) / 'bot.sqlite3') as db:
         assert db.execute('PRAGMA quick_check').fetchone() == ('ok',)
         assert db.execute('SELECT value FROM events').fetchall() == [(1,)]

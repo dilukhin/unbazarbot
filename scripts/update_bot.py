@@ -181,10 +181,19 @@ class MainMoved(ValueError):
     pass
 
 
+def wait_started(inspect, revision):
+    # Type=simple may report a MainPID before the child has entered its cwd.
+    for _ in range(10):
+        status = inspect()
+        if status['running'] == status['selected'] == revision:
+            return status
+        time.sleep(0.2)
+    raise RuntimeError('Служба не запустила выбранную ревизию')
+
+
 def apply(args,release, *, journal=None, start_permit=None, inspect=None):
     managed = getattr(args, 'managed', False)
-    revision = main_revision(args.repo, managed=True) if managed else main_revision(args.repo)
-    if revision!=args.revision:
+    if not managed and main_revision(args.repo)!=args.revision:
         raise MainMoved('main изменился после prepare; повторите check до остановки службы')
     ensure_release_compatible(args.database,release)
     verify_prepared(release,args.revision)
@@ -252,6 +261,8 @@ def apply(args,release, *, journal=None, start_permit=None, inspect=None):
     private_copy(args.config,backup/'config.yaml')
     private_copy(args.env_file,backup/'bot.env')
     (backup/'release.json').write_text(json.dumps({'previous':str(previous),'new':str(release),'service':args.service}))
+    if managed and main_revision(args.repo, managed=True) != args.revision:
+        raise MainMoved('main изменился после prepare; повторите check до остановки службы')
     record(phase='switching')
     ctl('stop')
     state=ctl('show','--property=ActiveState','--value')
@@ -267,13 +278,13 @@ def apply(args,release, *, journal=None, start_permit=None, inspect=None):
         if current.resolve()!=previous:
             switch_link(current,previous)
         start()
+        if inspect:
+            wait_started(inspect, baseline['running'])
         raise
     record(start_attempted=True)
     try:
         start()
-        launched = inspect() if inspect else None
-        if inspect and (launched['running'] != args.revision or launched['selected'] != args.revision):
-            raise RuntimeError('Служба не запустила выбранную ревизию')
+        launched = wait_started(inspect, args.revision) if inspect else None
         if inspect:
             record(start_observed=True)
         restarts=ctl('show','--property=NRestarts','--value')

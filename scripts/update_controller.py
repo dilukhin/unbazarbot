@@ -199,6 +199,15 @@ class Controller:
     def fetch_main(self):
         return update_bot.main_revision(self.settings.repo, managed=True)
 
+    def installed_version(self, revision):
+        if revision is None:
+            return None
+        source = self.settings.releases / revision / 'voicebot/version.py'
+        try:
+            return version_from_source(source.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError):
+            return None
+
     def proposal(self, identity):
         with self.fetch_lock:
             with self.journal.transaction() as db:
@@ -215,11 +224,6 @@ class Controller:
             repo = self.settings.repo
             summary = update_bot.run(['git', '-C', repo, 'show', '-s', '--format=%s', revision], timeout=5)
             summary = ''.join(c for c in summary if c.isprintable()).strip()[:200]
-            previous_source = self.settings.releases / previous / 'voicebot/version.py'
-            try:
-                previous_version = version_from_source(previous_source.read_text(encoding='utf-8'))
-            except (OSError, UnicodeError):
-                previous_version = None
             try:
                 candidate_version = version_from_source(update_bot.run(
                     ['git', '-C', repo, 'show', revision + ':voicebot/version.py'], timeout=5))
@@ -235,7 +239,7 @@ class Controller:
                 db.execute('INSERT INTO offers VALUES (?,?,?,?,?,?,?,NULL,NULL)',
                            (offer, revision, previous, now + OFFER_TTL, *identity))
             return {'offer': offer, 'previous': previous, 'revision': revision, 'summary': summary,
-                    'previous_version': previous_version, 'version': candidate_version}
+                    'previous_version': self.installed_version(previous), 'version': candidate_version}
 
     def decide(self, action, offer, identity):
         with self.journal.transaction() as db:
@@ -327,9 +331,17 @@ class Controller:
             LOG.warning('Сбой выполнения заявки %s (%s)', op_id, type(exc).__name__)
             with self.journal.transaction() as db:
                 attempt = self.journal.operation(db, op_id)
-            detail = str(exc) if isinstance(exc, UpdateError) else (
-                'Проверьте журнал службы обновления и состояние выпуска.')
             outcome = self.failed_outcome(attempt)
+            if isinstance(exc, UpdateError):
+                detail = str(exc)
+            elif attempt['phase'] == 'queued':
+                detail = 'Проверьте связь с GitHub, рабочую копию и запущенный выпуск.'
+            elif attempt['phase'] == 'preparing':
+                detail = ('Проверьте подготовку выпуска, рабочие пути и совместимость SQLite. '
+                          if outcome == 'failed' else 'Проверьте подготовку выпуска и фактическое состояние службы. ')
+                detail += 'Сведения о сбое — в журнале контроллера.'
+            else:
+                detail = 'Сбой переключения. Проверьте status, history и журнал контроллера.'
         return self.journal.update(op_id, phase=outcome, detail=detail)
 
     def failed_outcome(self, operation):
@@ -404,7 +416,9 @@ class Controller:
                 return [dict(row) for row in db.execute('SELECT * FROM operations ORDER BY accepted DESC LIMIT 20')]
             latest = self.journal.unresolved(db) or db.execute(
                 'SELECT * FROM operations ORDER BY accepted DESC LIMIT 1').fetchone()
-        return {'service': self.snapshot(), 'operation': dict(latest) if latest else None}
+        service = self.snapshot()
+        service['version'] = self.installed_version(service['running'])
+        return {'service': service, 'operation': dict(latest) if latest else None}
 
 
 class SocketHandler(socketserver.StreamRequestHandler):

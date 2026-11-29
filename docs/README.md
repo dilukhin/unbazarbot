@@ -26,6 +26,7 @@ GitHub — основной изменяемый источник истины �
 - [access_management_ru.md](access_management_ru.md) — выдача и отзыв доступа.
 - [budget_ru.md](budget_ru.md) — ограничения платных запросов и учёт расходов.
 - [formatter_ru.md](formatter_ru.md) — необязательное оформление текста.
+- [update_controller_ru.md](update_controller_ru.md) — консоль, Telegram и независимый контроллер.
 - [update_procedure_ru.md](update_procedure_ru.md) — проверка, подготовка, обновление и восстановление.
 - [vserv_update_task_ru.md](vserv_update_task_ru.md) — историческое задание 0.2.0 и границы следующего отдельного выпуска.
 

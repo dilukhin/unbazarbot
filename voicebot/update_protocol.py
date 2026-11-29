@@ -19,6 +19,7 @@ OUTCOMES = {
     'stale': 'Основная ветка изменилась. Проверьте новое предложение.',
     'failed': 'Новый выпуск не запущен. Прежний выпуск работает.',
     'recovery': 'Требуется ручное восстановление по инструкции. Рабочая база сохранена.',
+    'recovered': 'Оператор подтвердил восстановление после сбоя.',
 }
 SHA = re.compile(r'[0-9a-f]{40}')
 OP_ID = re.compile(r'[0-9a-f]{32}')
@@ -66,6 +67,8 @@ def describe_status(status, *, private=False):
     service = status['service']
     lines = [f"Служба: {service['state']}",
              f"Работает: {service['running'] or 'ревизия не подтверждена'}"]
+    if service.get('version'):
+        lines.append('Версия: ' + service['version'])
     if service['selected'] != service['running'] or not service['running']:
         lines.append(f"Выбрано ссылкой current: {service['selected'] or 'ревизия не подтверждена'}")
     if status['operation']:

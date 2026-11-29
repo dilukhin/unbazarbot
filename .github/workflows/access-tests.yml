@@ -12,6 +12,8 @@ jobs:
         python: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -19,3 +21,14 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg util-linux
       - run: python -m compileall -q bot.py voicebot scripts tests
       - run: python -m pytest -q
+  update-systemd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo bash tests/systemd_update_smoke.sh "$PWD" "$(command -v python)"

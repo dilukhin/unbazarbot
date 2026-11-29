@@ -273,14 +273,22 @@ async def transcribe_message_media(
         ctx.audio_slots.release()
         slot_owned = False
         estimate = quote()
-        if not estimate.available:
+        if not estimate.available or not estimate.providers:
             await ctx.db.fail_job(job_id, "TariffUnavailable")
             await ctx.db.release_financial_not_sent(job_id)
             if not require_auto:
                 await message.answer("Проверенная стоимость стала недоступна; платный запрос остановлен.")
             return
+        providers = estimate.providers
+
+        def quote_for_request():
+            current = quote()
+            if current.providers != providers:
+                return Estimate("unsafe", "approved-routes-changed")
+            return current
+
         async def before_send():
-            await ctx.db.mark_financial_sending(job_id, quote, ctx.config.allow_private_transcription_for_admins)
+            await ctx.db.mark_financial_sending(job_id, quote_for_request, ctx.config.allow_private_transcription_for_admins)
         await before_send()
         paid_started = True
         result = await ctx.transcriber.transcribe(
@@ -289,6 +297,7 @@ async def transcribe_message_media(
             audio_format=prepared.audio_format,
             language=ctx.config.language,
             temperature=ctx.config.temperature,
+            providers=providers,
             before_send=before_send,
         )
         output_text = result.text

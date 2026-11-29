@@ -75,6 +75,7 @@ class ModelTariff:
     endpoints: tuple[tuple[Rate, ...], ...] = ()
     reservation_floor: Decimal = Decimal(0)
     reservation_quantum: Decimal = Decimal(0)
+    providers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class Snapshot:
     source_checked_at: datetime
     published_at: datetime
     models: Mapping[str, ModelTariff]
+    schema: int = 1
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,7 @@ class Estimate:
     observed_rub: Decimal | None = None
     snapshot_id: str | None = None
     checked_at: datetime | None = None
+    providers: tuple[str, ...] = ()
 
     @property
     def available(self) -> bool:
@@ -133,18 +136,28 @@ def content_hash(content) -> str:
     return "sha256:" + hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
-def _documented_audio(model_id, value, ceilings):
-    profile = "routerai-whisper-turbo-seconds-v1"
+TURBO_MODEL = "openai/whisper-large-v3-turbo"
+TURBO_PROVIDERS = frozenset({"deepinfra", "groq"})
+PROVIDER = re.compile(r"[a-z0-9_.-]{1,100}\Z")
+ROUTE_EXCLUSION_REASONS = {
+    "unreviewed-provider", "provider-missing", "incomplete-pricing-units",
+    "invalid-api-metadata", "price-over-ceiling", "billing-contract-shape-changed",
+}
+
+
+def _documented_audio(model_id, value, ceilings, *, scoped):
+    profile = "routerai-whisper-turbo-seconds-v2" if scoped else "routerai-whisper-turbo-seconds-v1"
     api = "audio/transcriptions"
     expected_units = {"prompt":"token", "seconds":"second", "completion":"token"}
-    if (model_id != "openai/whisper-large-v3-turbo" or value.get("api") != api
+    if (model_id != TURBO_MODEL or value.get("api") != api
             or value.get("architecture") != {"input_modalities":["audio"], "output_modalities":["transcription"]}
             or set(ceilings) != set(expected_units)
             or any(ceilings[k].unit != u or ceilings[k].rub != Decimal("0" if k == "completion" else "0.0013")
                    for k,u in expected_units.items())):
         raise TariffError("unsupported documented billing scope")
     eps=value["endpoints"]
-    if len(eps)!=2 or {e["provider"] for e in eps}!={"deepinfra","groq"}:
+    providers = {ep["provider"] for ep in eps}
+    if not providers or not providers <= TURBO_PROVIDERS or (not scoped and providers != TURBO_PROVIDERS):
         raise TariffError("documented billing routes changed")
     routes=[];rates=[]
     for ep in sorted(eps,key=lambda e:e["provider"]):
@@ -166,13 +179,28 @@ def _documented_audio(model_id, value, ceilings):
         "ceiling":{"rub":"0.0013","unit":"second"},"routes":routes}
     if value["billing_contract"]!=expected:
         raise TariffError("untrusted documented billing contract")
-    return ModelTariff(model_id,"available",None,api,(ceilings["seconds"],),tuple(rates),Decimal(60),Decimal(1))
+    return ModelTariff(model_id,"available",None,api,(ceilings["seconds"],),tuple(rates),Decimal(60),Decimal(1),
+                       providers=tuple(sorted(providers)))
 
 
-def _model(model_id, value) -> ModelTariff:
+def _model(model_id, value, *, schema) -> ModelTariff:
     if not isinstance(value, dict) or value.get("id") != model_id:
         raise TariffError("invalid model identity")
     status = value.get("status")
+    scoped = schema == 2 and model_id == TURBO_MODEL
+    if scoped:
+        excluded = value.get("excluded_routes")
+        if (not isinstance(excluded, dict) or len(excluded) > 64 + len(TURBO_PROVIDERS)
+                or any(not PROVIDER.fullmatch(tag) or not isinstance(reason, str)
+                       or reason not in ROUTE_EXCLUSION_REASONS for tag, reason in excluded.items())):
+            raise TariffError("invalid scoped exclusions")
+        if status == "available" and "billing_contract" not in value:
+            raise TariffError("missing scoped billing contract")
+        if status == "unpriced" and (value.get("endpoints") != [] or "billing_contract" in value
+                or (value.get("reason") != "model-missing" and not TURBO_PROVIDERS <= excluded.keys())):
+            raise TariffError("invalid unpriced scoped model")
+    elif "excluded_routes" in value:
+        raise TariffError("unexpected scoped exclusions")
     if status == "unpriced":
         return ModelTariff(model_id, "unpriced", "publisher-unpriced", value.get("api"))
     if "billing_review" in value:
@@ -195,7 +223,8 @@ def _model(model_id, value) -> ModelTariff:
         ceilings[component] = Rate(component, bound["unit"], _price(bound.get("rub")))
     endpoints, providers = [], set()
     for ep in eps:
-        if not isinstance(ep, dict) or not isinstance(ep.get("provider"), str) or ep["provider"] in providers:
+        if (not isinstance(ep, dict) or not isinstance(ep.get("provider"), str)
+                or not PROVIDER.fullmatch(ep["provider"]) or ep["provider"] in providers):
             raise TariffError("invalid provider identity")
         providers.add(ep["provider"])
         if ep.get("source_url") != f"{SOURCE}/{model_id}/endpoints":
@@ -214,9 +243,12 @@ def _model(model_id, value) -> ModelTariff:
                 return ModelTariff(model_id, "unsafe", "unapproved-unit-or-price", api)
             rates.append(Rate(component, bound.unit, rate))
         endpoints.append(tuple(rates))
+    if scoped and (providers & excluded.keys() or not TURBO_PROVIDERS <= providers | excluded.keys()):
+        raise TariffError("invalid scoped exclusions")
     if "billing_contract" in value:
-        return _documented_audio(model_id,value,ceilings)
-    return ModelTariff(model_id, "available", None, api, tuple(ceilings.values()), tuple(endpoints))
+        return _documented_audio(model_id,value,ceilings,scoped=scoped)
+    return ModelTariff(model_id, "available", None, api, tuple(ceilings.values()), tuple(endpoints),
+                       providers=tuple(sorted(providers)))
 
 
 def parse_document(raw: bytes, *, now: datetime) -> Snapshot:
@@ -224,7 +256,7 @@ def parse_document(raw: bytes, *, now: datetime) -> Snapshot:
         raise TariffError("published document oversized")
     try:
         value = json.loads(raw, parse_float=_reject_float, parse_constant=_reject_float, object_pairs_hook=_unique_object)
-        if not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1:
+        if not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] not in (1, 2):
             raise TariffError("incompatible schema")
         for key, expected in (("owner", OWNER), ("publisher", PUBLISHER), ("_managed_notice", NOTICE), ("source_url", SOURCE), ("state", "published")):
             if value.get(key) != expected:
@@ -243,8 +275,10 @@ def parse_document(raw: bytes, *, now: datetime) -> Snapshot:
         models = content.get("models")
         if not isinstance(models, dict) or not 1 <= len(models) <= 10000 or not all(isinstance(k, str) and MODEL_ID.fullmatch(k) for k in models):
             raise TariffError("invalid models")
-        result = {key: _model(key, record) for key, record in models.items()}
-        return Snapshot(value["snapshot_id"], checked, published, MappingProxyType(result))
+        if value["schema"] == 2 and TURBO_MODEL not in models:
+            raise TariffError("missing scoped model")
+        result = {key: _model(key, record, schema=value["schema"]) for key, record in models.items()}
+        return Snapshot(value["snapshot_id"], checked, published, MappingProxyType(result), schema=value["schema"])
     except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
         raise TariffError("published document validation failed") from None
 
@@ -287,9 +321,12 @@ class PriceCatalog:
                     disk = parse_document(disk_raw, now=self.clock())
                 except TariffError:
                     disk = None  # A fully validated remote document can repair a corrupt local cache.
-                if disk is not None and (previous is None or disk.source_checked_at > previous.source_checked_at):
+                if disk is not None and (previous is None or
+                        (disk.schema, disk.source_checked_at) > (previous.schema, previous.source_checked_at)):
                     previous = disk
             if previous:
+                if snapshot.schema < previous.schema:
+                    raise TariffError("price schema rollback")
                 if snapshot.source_checked_at < previous.source_checked_at or snapshot.published_at < previous.published_at:
                     raise TariffError("older published observation")
                 if snapshot.source_checked_at == previous.source_checked_at and snapshot.snapshot_id != previous.snapshot_id:
@@ -387,7 +424,8 @@ class PriceCatalog:
                 context.prec = 400
                 upper = cost(model.ceilings)
                 observed = max(cost(endpoint) for endpoint in model.endpoints)
-                return Estimate("available", max_rub=upper, bazariki=upper * Decimal(100), observed_rub=observed, **info)
+                return Estimate("available", max_rub=upper, bazariki=upper * Decimal(100), observed_rub=observed,
+                                providers=model.providers, **info)
         except TariffError:
             return Estimate("unsafe", "usage-bound-unknown", **info)
 

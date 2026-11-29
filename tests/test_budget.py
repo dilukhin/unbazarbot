@@ -243,6 +243,7 @@ class PipelineTests(DatabaseCase):
             await transcribe_message_media(message,message,self.ctx,self.bot,self.config.default_model)
         self.assertEqual(download.call_count,1)
         self.ctx.transcriber.transcribe.assert_awaited_once()
+        self.assertEqual(self.ctx.transcriber.transcribe.await_args.kwargs["providers"], ("test-provider",))
 
     async def test_parallel_pipeline_calls_only_pay_once(self):
         release=asyncio.Event();started=asyncio.Event()

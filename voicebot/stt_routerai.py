@@ -6,6 +6,7 @@ from typing import Any
 import base64
 import math
 import json
+import re
 from decimal import Decimal
 
 import httpx
@@ -43,6 +44,7 @@ class RouterAITranscriber:
         audio_format: str,
         language: str = "ru",
         temperature: float | None = None,
+        providers: tuple[str, ...] | None = None,
         before_send=None,
     ) -> TranscriptionResult:
         audio_path = Path(audio_path)
@@ -60,6 +62,11 @@ class RouterAITranscriber:
         }
         if temperature is not None:
             payload["temperature"] = temperature
+        if providers is not None:
+            if (not isinstance(providers, tuple) or not providers
+                    or any(not isinstance(tag, str) or not re.fullmatch(r"[a-z0-9_.-]{1,100}", tag) for tag in providers)):
+                raise ProviderCallError("No valid approved RouterAI providers", sent=False)
+            payload["provider"] = {"only": list(providers)}
         try:
             body=json.dumps(payload,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf-8')
         except (ValueError,UnicodeError):

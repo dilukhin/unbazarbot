@@ -10,6 +10,7 @@ from voicebot.tariffs import PriceCatalog,Quantity,TariffError,content_hash,pars
 NOW=datetime(2026,11,2,10,2,tzinfo=timezone.utc)
 MODEL='openai/whisper-large-v3-turbo'
 FIXTURE=Path(__file__).parent/'fixtures/routerai_turbo_contract.json'
+SCOPED_FIXTURE = FIXTURE.with_name("routerai_turbo_scoped.json")
 
 
 def document():return json.loads(FIXTURE.read_text())
@@ -71,3 +72,34 @@ class TurboContractTests(unittest.TestCase):
             broken['snapshot_id']=content_hash(broken['content'])
             with self.assertRaises(TariffError):s._accept(json.dumps(broken).encode())
             self.assertEqual(s.path.read_bytes(),raw)
+
+    def test_scoped_snapshot_only_quotes_approved_routes_and_refuses_downgrade(self):
+        from datetime import timedelta
+        with tempfile.TemporaryDirectory() as t:
+            scoped = json.loads(SCOPED_FIXTURE.read_text())
+            s = PriceCatalog(Path(t) / "cache", clock=lambda: NOW + timedelta(hours=2))
+            s._accept(SCOPED_FIXTURE.read_bytes())
+            quote = s.estimate_audio(MODEL, Decimal("1.25"))
+            self.assertEqual(quote.providers, ("deepinfra", "groq"))
+            self.assertEqual(quote.max_rub, Decimal("0.078"))
+            self.assertEqual(scoped["content"]["models"][MODEL]["excluded_routes"], {"primeintellect": "unreviewed-provider"})
+            old = document()
+            old.update(source_checked_at="2026-11-02T11:02:00Z", published_at="2026-11-02T11:03:00Z")
+            with self.assertRaisesRegex(TariffError, "schema rollback"):
+                s._accept(json.dumps(old).encode())
+            self.assertEqual(s.path.read_bytes(), SCOPED_FIXTURE.read_bytes())
+
+    def test_scoped_model_cannot_add_unreviewed_route_or_remove_contract(self):
+        from datetime import timedelta
+        for mutation in ("provider", "overlap", "contract"):
+            value = json.loads(SCOPED_FIXTURE.read_text())
+            model = value["content"]["models"][MODEL]
+            if mutation == "provider":
+                model["endpoints"][0]["provider"] = "not-reviewed"
+            elif mutation == "overlap":
+                model["excluded_routes"]["groq"] = "unreviewed-provider"
+            else:
+                del model["billing_contract"]
+            value["snapshot_id"] = content_hash(value["content"])
+            with self.subTest(mutation=mutation), self.assertRaises(TariffError):
+                parse_document(json.dumps(value).encode(), now=NOW + timedelta(hours=2))

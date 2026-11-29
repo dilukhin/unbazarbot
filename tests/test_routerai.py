@@ -1,14 +1,40 @@
 from pathlib import Path
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import httpx
 
-from voicebot.stt_routerai import RouterAITranscriber
+from voicebot.stt_routerai import ProviderCallError, RouterAITranscriber
 
 
 class RouterAITests(unittest.IsolatedAsyncioTestCase):
+    async def test_scoped_request_never_retries_without_provider_only(self):
+        original = httpx.AsyncClient
+        requests = []
+
+        def handle(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(503, json={"error": "approved providers unavailable"})
+
+        def client(**kwargs):
+            return original(transport=httpx.MockTransport(handle), **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "voice.ogg"
+            path.write_bytes(b"synthetic")
+            with patch("voicebot.stt_routerai.httpx.AsyncClient", side_effect=client):
+                transcriber = RouterAITranscriber("TEST_ONLY")
+                with self.assertRaisesRegex(ProviderCallError, "HTTP 503"):
+                    await transcriber.transcribe(path, model="m", audio_format="ogg",
+                                                 providers=("deepinfra", "groq"))
+                with self.assertRaises(ProviderCallError) as caught:
+                    await transcriber.transcribe(path, model="m", audio_format="ogg", providers=())
+                self.assertFalse(caught.exception.sent)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["provider"], {"only": ["deepinfra", "groq"]})
+
     async def call(self,payload,status=200):
         original=httpx.AsyncClient
         captured=[]

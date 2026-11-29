@@ -1,0 +1,11 @@
+{
+  "repo": "/opt/unbazarbot/source",
+  "current": "/opt/unbazarbot/current",
+  "releases": "/opt/unbazarbot/releases",
+  "config": "/etc/unbazarbot/config.yaml",
+  "env_file": "/etc/unbazarbot/bot.env",
+  "database": "/var/lib/unbazarbot/bot.sqlite3",
+  "backups": "/var/lib/unbazarbot/backups",
+  "owners": [],
+  "notification_token_file": null
+}

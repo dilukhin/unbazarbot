@@ -24,16 +24,16 @@ ORIGINS={'https://github.com/dilukhin/unbazarbot.git','https://github.com/dilukh
          'git@github.com:dilukhin/unbazarbot.git','ssh://git@github.com/dilukhin/unbazarbot.git'}
 
 
-def run(args,*,cwd=None,binary=False):
+def run(args,*,cwd=None,binary=False,timeout=300):
     env={**os.environ,'GIT_TERMINAL_PROMPT':'0'}
     result=subprocess.run([str(arg) for arg in args],cwd=cwd,env=env,capture_output=True,
-                          text=not binary,timeout=300)
+                          text=not binary,timeout=timeout)
     if result.returncode:
         raise RuntimeError('Операция '+str(args[0])+' не выполнена; вывод скрыт для защиты рабочих данных')
     return result.stdout
 
 
-def main_revision(repo):
+def main_revision(repo, *, managed=False):
     repo=repo.resolve()
     if not (repo/'.git').exists():
         raise ValueError('Нужна существующая рабочая копия Git')
@@ -41,8 +41,12 @@ def main_revision(repo):
         raise ValueError('Корень репозитория не совпадает')
     if run(['git','-C',repo,'config','--get','remote.origin.url']).strip() not in ORIGINS:
         raise ValueError('origin не соответствует dilukhin/unbazarbot')
-    run(['git','-C',repo,'fetch','--quiet','origin','main'])
-    revision=run(['git','-C',repo,'rev-parse','refs/remotes/origin/main']).strip()
+    if managed:
+        run(['git','-C',repo,'fetch','--quiet','--no-tags','origin','refs/heads/main'],timeout=20)
+        revision=run(['git','-C',repo,'rev-parse','FETCH_HEAD^{commit}']).strip()
+    else:
+        run(['git','-C',repo,'fetch','--quiet','origin','main'])
+        revision=run(['git','-C',repo,'rev-parse','refs/remotes/origin/main']).strip()
     if not re.fullmatch('[0-9a-f]{40}',revision):
         raise ValueError('Не удалось определить main')
     return revision
@@ -95,6 +99,12 @@ def verify_prepared(release,revision):
         raise ValueError('Подготовленный выпуск изменён')
 
 
+def release_command(args, command, *, cwd=None):
+    if getattr(args, 'managed', False):
+        command = ['/usr/bin/setpriv', '--no-new-privs', '--', *command]
+    return run(command, cwd=cwd) if cwd else run(command)
+
+
 def prepare(args,revision):
     if args.revision!=revision:
         raise ValueError('Выбранный SHA должен совпадать с текущим origin/main; повторите check')
@@ -117,16 +127,16 @@ def prepare(args,revision):
         # Inspect the candidate before executing any of its code or migrations.
         ensure_release_compatible(args.database,release)
         (release/'REVISION').write_text(revision+'\n')
-        run([sys.executable,'-m','venv',release/'.venv'])
+        release_command(args,[sys.executable,'-m','venv',release/'.venv'])
         python=release/'.venv/bin/python'
-        run([python,'-m','pip','install','-r',release/'requirements.lock'])
-        run([python,'-m','compileall','-q','bot.py','voicebot','scripts','tests'],cwd=release)
-        run([python,'-m','pytest','-q'],cwd=release)
+        release_command(args,[python,'-m','pip','install','-r',release/'requirements.lock'])
+        release_command(args,[python,'-m','compileall','-q','bot.py','voicebot','scripts','tests'],cwd=release)
+        release_command(args,[python,'-m','pytest','-q'],cwd=release)
         (release/'.ready').write_text(json.dumps({'revision':revision,'files':code_hashes(release)}))
     python=release/'.venv/bin/python'
     if (release/CONTRACT_FILE).exists():
-        run([python,release/'scripts/media_doctor.py'],cwd=release)
-    run([python,release/'scripts/maintenance.py','trial','--config',args.config,
+        release_command(args,[python,release/'scripts/media_doctor.py'],cwd=release)
+    release_command(args,[python,release/'scripts/maintenance.py','trial','--config',args.config,
          '--database',args.database,'--env-file',args.env_file],cwd=release)
     return release
 
@@ -138,6 +148,11 @@ def switch_link(current,target):
     try:
         temporary.symlink_to(target,target_is_directory=True)
         os.replace(temporary,current)
+        fd = os.open(current.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -162,9 +177,15 @@ def backup_tariffs(args,backup):
             private_copy(source,backup/name)
 
 
-def apply(args,release):
-    if main_revision(args.repo)!=args.revision:
-        raise ValueError('main изменился после prepare; повторите check до остановки службы')
+class MainMoved(ValueError):
+    pass
+
+
+def apply(args,release, *, journal=None, start_permit=None, inspect=None):
+    managed = getattr(args, 'managed', False)
+    revision = main_revision(args.repo, managed=True) if managed else main_revision(args.repo)
+    if revision!=args.revision:
+        raise MainMoved('main изменился после prepare; повторите check до остановки службы')
     ensure_release_compatible(args.database,release)
     verify_prepared(release,args.revision)
     external_runtime(args,release)
@@ -179,11 +200,38 @@ def apply(args,release):
         raise ValueError('Запускайте скрипт от владельца рабочей базы')
     prefix=['sudo','-n'] if args.sudo else []
     def ctl(*values):
+        if managed:
+            modifying = values[0] in {'stop', 'start'}
+            command = (['/usr/bin/sudo', '-n'] if args.sudo and modifying else [])
+            command += ['/usr/bin/systemctl', *values, args.service]
+            return run(command).strip()
         return run(prefix+['systemctl',*values,args.service]).strip()
+    def record(**fields):
+        if journal:
+            journal(**fields)
+    def start():
+        if start_permit:
+            with start_permit():
+                ctl('start')
+        else:
+            ctl('start')
     if ctl('show','--property=WorkingDirectory','--value')!=str(current):
         raise ValueError('WorkingDirectory службы должен указывать на current')
-    if str(current/'.venv/bin/python') not in ctl('show','--property=ExecStart','--value'):
+    exec_start = ctl('show','--property=ExecStart','--value')
+    if str(current/'.venv/bin/python') not in exec_start:
         raise ValueError('ExecStart службы должен использовать окружение current')
+    if managed:
+        import pwd
+        python = current / '.venv/bin/python'
+        if f'path={python} ; argv[]={python} {current}/bot.py ;' not in exec_start:
+            raise ValueError('ExecStart должен запускать bot.py из current')
+        if ctl('show','--property=User','--value') != pwd.getpwuid(os.geteuid()).pw_name:
+            raise ValueError('Служба и исполнитель должны работать от владельца БД')
+        if ctl('show','--property=NoNewPrivileges','--value') != 'yes':
+            raise ValueError('Службе бота требуется NoNewPrivileges=yes')
+        condition = ctl('show','--property=ExecCondition','--value')
+        if '/opt/unbazarbot-controller/scripts/update_controller.py guard ; ignore_errors=no' not in condition:
+            raise ValueError('Подключите условие запуска из инструкции контроллера')
     environment=ctl('show','--property=EnvironmentFiles','--value')
     if environment!=str(args.env_file)+' (ignore_errors=no)':
         raise ValueError('Нужен единственный EnvironmentFile с рабочими путями')
@@ -191,14 +239,20 @@ def apply(args,release):
         raise ValueError('Для остановки медиапроцессов требуется KillMode=control-group')
     if ctl('is-active')!='active':
         raise ValueError('Исходная служба не активна; требуется отдельная диагностика')
+    baseline = inspect() if inspect else None
+    if baseline and (not baseline['running'] or baseline['running'] != baseline['selected']
+                     or previous != args.releases.resolve() / baseline['running']):
+        raise ValueError('Запущенный выпуск не совпадает с current')
     args.backups.mkdir(parents=True,mode=0o700,exist_ok=True)
     if args.backups.stat().st_mode & 0o077:
         raise ValueError('Каталог резервных копий должен быть закрыт')
     backup=args.backups/(datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8])
     backup.mkdir(mode=0o700)
+    record(backup=str(backup))
     private_copy(args.config,backup/'config.yaml')
     private_copy(args.env_file,backup/'bot.env')
     (backup/'release.json').write_text(json.dumps({'previous':str(previous),'new':str(release),'service':args.service}))
+    record(phase='switching')
     ctl('stop')
     state=ctl('show','--property=ActiveState','--value')
     if state not in {'inactive','failed'}:
@@ -206,24 +260,36 @@ def apply(args,release):
     # Если ошибка здесь, новый процесс ещё не запускался: прежнюю службу можно вернуть.
     try:
         backup_database(args.database,backup/'bot.sqlite3')
+        record(database_backup=True)
         backup_tariffs(args,backup)
         switch_link(current,release)
     except BaseException:
         if current.resolve()!=previous:
             switch_link(current,previous)
-        ctl('start')
+        start()
         raise
+    record(start_attempted=True)
     try:
-        ctl('start')
+        start()
+        launched = inspect() if inspect else None
+        if inspect and (launched['running'] != args.revision or launched['selected'] != args.revision):
+            raise RuntimeError('Служба не запустила выбранную ревизию')
+        if inspect:
+            record(start_observed=True)
         restarts=ctl('show','--property=NRestarts','--value')
         for _ in range(10):
             time.sleep(1)
-            if ctl('is-active')!='active' or ctl('show','--property=NRestarts','--value')!=restarts:
+            if (ctl('is-active')!='active' or ctl('show','--property=NRestarts','--value')!=restarts
+                    or (inspect and inspect() != launched)):
                 raise RuntimeError('Новая служба не удержалась в активном состоянии')
-        run([current/'.venv/bin/python',current/'scripts/maintenance.py','health',
+        release_command(args,[current/'.venv/bin/python',current/'scripts/maintenance.py','health',
              '--config',args.config,'--database',args.database,'--env-file',args.env_file],cwd=current)
+        if inspect and inspect() != launched:
+            raise RuntimeError('Процесс изменился во время проверки SQLite')
     except BaseException:
         ctl('stop')
+        if managed and ctl('show','--property=ActiveState','--value') not in {'inactive', 'failed'}:
+            raise RuntimeError('Не удалось подтвердить остановку нового выпуска')
         switch_link(current,previous)
         # После запуска нельзя исключить новые сообщения; БД не перезаписывается.
         print('Обновление остановлено. Предыдущий код возвращён, служба оставлена остановленной.\n'

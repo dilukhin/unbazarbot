@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+"""Управление обновлением Unbazarbot из консоли Linux."""
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from voicebot.update_protocol import (
+    ACTIVE, SOCKET, UpdateError, describe_offer, describe_operation, describe_status, request,
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('status', 'update', 'history'))
+    args = parser.parse_args()
+    path = os.getenv('UNBAZARBOT_UPDATE_SOCKET') or SOCKET
+    try:
+        if args.action == 'status':
+            print(describe_status(request(path, 'status'), private=True))
+            return 0
+        if args.action == 'history':
+            history = request(path, 'history')
+            if not history:
+                print('Попыток обновления пока не было.')
+            for operation in history:
+                print(datetime.fromtimestamp(operation['accepted']).astimezone().isoformat(timespec='seconds'))
+                print(describe_operation(operation, private=True), end='\n\n')
+            return 0
+        offer = request(path, 'propose')
+        if 'operation' in offer:
+            operation = offer['operation']
+        else:
+            print(describe_offer(offer))
+            approval = input('Обновить? [д/N] ').strip().lower()
+            confirmed = approval in {'д', 'да', 'y', 'yes'}
+            operation = request(path, 'confirm' if confirmed else 'cancel', id=offer['offer'])
+        phase = None
+        while True:
+            if operation['phase'] != phase:
+                print(describe_operation(operation, private=True), flush=True)
+                phase = operation['phase']
+            if phase not in ACTIVE:
+                return 0 if phase in ('succeeded','already','cancelled') else 1
+            time.sleep(1)
+            operation = request(path, 'operation', id=operation['id'])
+            if not operation:
+                raise UpdateError('Заявка недоступна. Проверьте status и history.')
+    except (KeyboardInterrupt, EOFError):
+        print('\nКонсоль завершена. Принятую заявку можно проверить через status или history.', file=sys.stderr)
+        return 130
+    except UpdateError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

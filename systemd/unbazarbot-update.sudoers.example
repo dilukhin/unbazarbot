@@ -1,0 +1,2 @@
+# Replace unbazarbot with the service account. Use visudo -cf before installing.
+unbazarbot ALL=(root) NOPASSWD: /usr/bin/systemctl stop unbazarbot.service, /usr/bin/systemctl start unbazarbot.service

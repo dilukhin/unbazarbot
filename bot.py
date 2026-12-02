@@ -21,6 +21,7 @@ from voicebot.formatter import RouterAIFormatter
 from voicebot.money_middleware import ExplicitMoneyInteraction
 from voicebot.money_ui import router as money_router
 from voicebot.runtime_paths import validate_tariff_path
+from voicebot.update_ui import router as update_router
 
 
 async def main() -> None:
@@ -64,6 +65,8 @@ async def main() -> None:
         dp.callback_query.outer_middleware(ExplicitMoneyInteraction())
         dp.include_router(money_router)
         dp.include_router(access_router)
+        if os.getenv('UNBAZARBOT_TELEGRAM_UPDATES') == '1':
+            dp.include_router(update_router)
         dp.include_router(router)
 
         logging.info("Starting @%s", config.bot_username or "unknown")

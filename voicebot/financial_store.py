@@ -149,40 +149,72 @@ class FinancialStore:
             await conn.execute("UPDATE financial_calls SET state='not-sent' WHERE job_id=?",(job_id,))
             return True
 
+    async def _protect_overrun(self, conn, row, usage, remote):
+        """Freeze and account for the highest known cost before releasing the write lock."""
+        highest = max((x for x in (usage, remote) if x is not None), default=None)
+        if highest is None or highest <= exact_cost(row['bound_rub']):
+            return False
+        try:
+            atoms = to_atoms(highest, rub=True)
+        except MoneyError:
+            # NULL in an overrun blocks the entire daily budget, not just this model.
+            atoms = None
+        await conn.execute(
+            "UPDATE financial_calls SET state='overrun',provider_atoms=? WHERE job_id=?",
+            (atoms, row['job_id']))
+        await conn.execute('INSERT OR IGNORE INTO frozen_models VALUES(?,?,?,?)',
+                           (row['provider_model'], 'cost-exceeded-reserve', row['job_id'],
+                            datetime.now(timezone.utc).isoformat()))
+        return True
+
     async def record_financial_response(self, job_id, result):
-        cost=exact_cost(result.cost)
-        identity=generation_id(getattr(result,'generation_id',None))
+        cost = exact_cost(result.cost)
+        identity = generation_id(getattr(result, 'generation_id', None))
         async with self.access_transaction() as conn:
-            await conn.execute("UPDATE transcription_jobs SET status='done',transcript=?,duration_seconds=? WHERE id=?",(result.text,result.duration_seconds,job_id))
-            await conn.execute("UPDATE paid_calls SET state='done' WHERE job_id=?",(job_id,))
-            await conn.execute("UPDATE financial_calls SET state='reported',usage_rub=?,generation_id=? WHERE job_id=? AND state IN ('reserved','sending')",(format(cost,'f') if cost is not None else None,identity,job_id))
+            row = await (await conn.execute('SELECT * FROM financial_calls WHERE job_id=?', (job_id,))).fetchone()
+            if not row or row['state'] not in {'reserved', 'sending'}:
+                raise MoneyError('Unexpected response state')
+            await conn.execute("UPDATE transcription_jobs SET status='done',transcript=?,duration_seconds=? WHERE id=?",
+                               (result.text, result.duration_seconds, job_id))
+            await conn.execute("UPDATE paid_calls SET state='done' WHERE job_id=?", (job_id,))
+            await conn.execute("UPDATE financial_calls SET state='reported',usage_rub=?,generation_id=? WHERE job_id=?",
+                               (format(cost, 'f') if cost is not None else None, identity, job_id))
+            return await self._protect_overrun(conn, row, cost, None)
 
     async def finalize_financial_response(self, job_id, generation=GenerationCost('unavailable')):
         async with self.access_transaction() as conn:
-            row=await (await conn.execute('SELECT * FROM financial_calls WHERE job_id=?',(job_id,))).fetchone()
-            if not row or row['state']=='settled':
+            row = await (await conn.execute('SELECT * FROM financial_calls WHERE job_id=?', (job_id,))).fetchone()
+            if not row or row['state'] not in {'reported', 'unknown', 'mismatch', 'overrun'}:
                 return
-            usage=exact_cost(row['usage_rub'])
-            remote=exact_cost(generation.cost) if generation.status=='verified' else None
-            observed=[v for v in (usage,remote) if v is not None]
-            overrun=any(v>exact_cost(row['bound_rub']) for v in observed)
-            provider_atoms=None
-            if observed:
-                try:
-                    provider_atoms=to_atoms(max(observed),rub=True)
-                except MoneyError:
-                    overrun=True
-            state='mismatch' if generation.status=='mismatch' or (usage is not None and remote is not None and usage!=remote) else 'unknown'
-            cost=remote if remote is not None else usage
-            if overrun:
-                state='overrun'
-                await conn.execute('INSERT OR IGNORE INTO frozen_models VALUES(?,?,?,?)',(row['provider_model'],'cost-exceeded-reserve',job_id,datetime.now(timezone.utc).isoformat()))
-            elif state!='mismatch' and cost is not None:
-                await self.settle_money(job_id,cost,conn=conn)
-                state='settled'
-                await conn.execute('UPDATE transcription_jobs SET cost_rub=? WHERE id=?',(format(cost,'f'),job_id))
-            await conn.execute('UPDATE financial_calls SET state=?,generation_rub=?,final_rub=?,provider_atoms=? WHERE job_id=?',
-                               (state,format(remote,'f') if remote is not None else None,format(cost,'f') if state=='settled' else None,provider_atoms,job_id))
+            usage = exact_cost(row['usage_rub'])
+            saved = exact_cost(row['generation_rub'])
+            incoming = exact_cost(generation.cost) if generation.status == 'verified' else None
+            # A late or incomplete metadata reply cannot retract previous evidence.
+            remote = max((x for x in (saved, incoming) if x is not None), default=None)
+            if row['state'] == 'mismatch' and (remote is None or remote <= exact_cost(row['bound_rub'])):
+                # A later quote inside the reserve is not a resolution of the original conflict.
+                return
+            if remote != saved:
+                await conn.execute('UPDATE financial_calls SET generation_rub=? WHERE job_id=?',
+                                   (format(remote, 'f'), job_id))
+            if await self._protect_overrun(conn, row, usage, remote):
+                return
+            if row['state'] == 'overrun':
+                return
+            mismatch = (generation.status == 'mismatch'
+                        or (usage is not None and remote is not None and usage != remote)
+                        or (saved is not None and incoming is not None and saved != incoming))
+            observed = [v for v in (usage, remote) if v is not None]
+            atoms = to_atoms(max(observed), rub=True) if observed else None
+            if mismatch or not observed:
+                await conn.execute('UPDATE financial_calls SET state=?,provider_atoms=? WHERE job_id=?',
+                                   ('mismatch' if mismatch else 'unknown', atoms, job_id))
+                return
+            cost = observed[0]
+            await self.settle_money(job_id, cost, conn=conn)
+            await conn.execute('UPDATE transcription_jobs SET cost_rub=? WHERE id=?', (format(cost, 'f'), job_id))
+            await conn.execute("UPDATE financial_calls SET state='settled',final_rub=?,provider_atoms=? WHERE job_id=?",
+                               (format(cost, 'f'), atoms, job_id))
 
     async def interrupt_financial_call(self, job_id, identity=None):
         async with self.access_transaction() as conn:
@@ -201,4 +233,10 @@ class FinancialStore:
         for row in rows:
             await self.release_financial_not_sent(row['job_id'])
         async with self.access_transaction() as conn:
+            # Older versions could lose the overrun flag after a failed metadata lookup.
+            rows = await (await conn.execute(
+                "SELECT * FROM financial_calls WHERE state IN ('reported','unknown','mismatch') "
+                "AND (usage_rub IS NOT NULL OR generation_rub IS NOT NULL)")).fetchall()
+            for row in rows:
+                await self._protect_overrun(conn, row, exact_cost(row['usage_rub']), exact_cost(row['generation_rub']))
             await conn.execute("UPDATE financial_calls SET state='unknown' WHERE state IN ('sending','reported')")

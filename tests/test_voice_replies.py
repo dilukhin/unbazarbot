@@ -1,4 +1,5 @@
 """Synthetic Telegram delivery with a real temporary financial journal."""
+import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -6,10 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from aiogram import Bot
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandObject
 from aiogram.methods import SendDocument, SendMessage
-from aiogram.types import CallbackQuery, Chat, Message, User, Voice
+from aiogram.types import CallbackQuery, Chat, Message, Update, User, Voice
 
 from tests.tariff_fixtures import catalog, prepare_synthetic_audio
 from tests.test_access import RecordingSession
@@ -20,6 +21,7 @@ from voicebot.formatter import FormatterConfig
 from voicebot.handlers import (AppContext, cmd_stats, cmd_transcribe, cmd_trf,
                                media_auto_or_private, trf_model_choice)
 from voicebot.money import MoneySettings
+from voicebot.provider_costs import GenerationCost
 from voicebot.stt_routerai import ProviderCallError
 
 
@@ -242,3 +244,277 @@ class VoiceReplies(DatabaseCase):
         after = await self.db.daily_statistics()
         self.assertEqual((after.rows[0]["calls"], after.states), (1, {"settled": 1}))
         self.assertGreater(after.used_atoms, 0)
+
+    async def test_reported_overrun_blocks_while_metadata_is_pending(self):
+        await self.db.register_admin_private_chat(1, 1, None, "Test")
+        self.result.cost = Decimal("8")
+        self.result.generation_id = "gen_test"
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def metadata(*args):
+            started.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return GenerationCost("verified", Decimal("9"))
+
+        self.ctx.transcriber.generation_cost.side_effect = metadata
+        first = self.message(-10)
+        task = asyncio.create_task(self.request(first, "voice"))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await self.request(self.message(-10, "new").model_copy(update={"message_id": 16}), "voice")
+            self.ctx.transcriber.transcribe.assert_awaited_once()
+            snapshot = await self.db.daily_statistics()
+            self.assertEqual(snapshot.used_atoms, 8 * 10**11)
+            self.assertEqual(snapshot.states, {"overrun": 1})
+            self.assertEqual(snapshot.frozen, [self.ctx.config.model().provider_model])
+            self.assertEqual([m.chat_id for m in self.session.calls], [1])
+            self.assertNotIn(TEXT, self.session.calls[0].text)
+            self.assertIsNotNone(await self.db.cached_transcript("file", self.ctx.config.default_model))
+            await cmd_stats(self.message(text="/stats"), self.ctx)
+            self.assertIn("Остаток с учётом резервов: 0 ₽", self.session.calls.pop().text)
+        finally:
+            release.set()
+            await task
+        self.assertEqual([m.chat_id for m in self.session.calls], [1, -10])
+        self.assertEqual((await self.db.daily_statistics()).used_atoms, 9 * 10**11)
+
+    async def test_reported_overrun_survives_failed_metadata_and_restart(self):
+        await self.db.register_admin_private_chat(1, 1, None, "Test")
+        self.result.cost = Decimal("8")
+        self.result.generation_id = "gen_test"
+        self.ctx.transcriber.generation_cost.side_effect = RuntimeError("PRIVATE")
+        target = self.message(-10)
+        await self.request(target, "tr")
+        self.assertEqual([m.chat_id for m in self.session.calls], [1, -10])
+        self.assertNotIn(TEXT, self.session.calls.pop(0).text)
+        self.check_one(target)
+        await self.db.close()
+        await self.db.open()
+        await self.db.recover_financial_calls()
+        await self.request(target, "tr")
+        self.check_one(target)
+        await self.request(self.message(-10, "second"), "voice")
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+        stats = await self.db.daily_statistics()
+        self.assertEqual((stats.states, stats.used_atoms), ({"overrun": 1}, 8 * 10**11))
+        await cmd_stats(self.message(text="/stats"), self.ctx)
+        self.assertIn("Остаток с учётом резервов: 0 ₽", self.session.calls.pop().text)
+
+    async def test_alias_rename_after_delivery_timeout_never_selects_default(self):
+        cfg = self.ctx.config
+        self.ctx.prices = catalog(self.path.parent / "prices.json",
+                                  [m.provider_model for m in cfg.models.values()])
+        target = self.message()
+        msg = self.message(text="/tr whisper_large", reply=target)
+        command = CommandObject(prefix="/", command="tr", args="whisper_large")
+        with patch.object(self.session, "make_request", side_effect=TimeoutError()):
+            await cmd_transcribe(msg, command, self.ctx, self.bot)
+        models = dict(cfg.models)
+        models["large"] = replace(models.pop("whisper_large"), alias="large")
+        self.ctx.config = replace(cfg, models=models)
+        for name in ("tr", "tr_raw"):
+            for alias in ("whisper_large", "typo"):
+                await cmd_transcribe(msg, CommandObject(prefix="/", command=name, args=alias),
+                                     self.ctx, self.bot)
+                self.assertIn("Неизвестная модель", self.session.calls.pop().text)
+        await cmd_transcribe(msg, CommandObject(prefix="/", command="tr", args="large"),
+                             self.ctx, self.bot)
+        self.check_one(target)
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+        self.assertEqual(self.download_mock.await_count, 1)
+        self.assertEqual((await self.db.daily_statistics()).states, {"settled": 1})
+
+    async def test_overlapping_auto_manual_at_recognition_metadata_and_delivery(self):
+        for stage in ("recognition", "metadata", "delivery"):
+            with self.subTest(stage=stage):
+                entered, proceed = asyncio.Event(), asyncio.Event()
+                self.result.generation_id = "gen_test"
+                original = self.session.make_request
+
+                async def pause(here):
+                    if here == stage and not entered.is_set():
+                        entered.set()
+                        await asyncio.wait_for(proceed.wait(), 5)
+
+                async def recognize(*args, **kwargs):
+                    await pause("recognition")
+                    return self.result
+
+                async def metadata(*args):
+                    await pause("metadata")
+                    return GenerationCost("verified", self.result.cost)
+
+                async def deliver(*args, **kwargs):
+                    await pause("delivery")
+                    return await original(*args, **kwargs)
+
+                self.ctx.transcriber.transcribe.side_effect = recognize
+                self.ctx.transcriber.generation_cost.side_effect = metadata
+                target = self.message(-10, stage)
+                with patch.object(self.session, "make_request", side_effect=deliver):
+                    task = asyncio.create_task(self.request(target, "voice"))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 5)
+                        await asyncio.wait_for(self.request(target, "tr"), 3)
+                    finally:
+                        proceed.set()
+                        await task
+                self.check_one(target)
+                await self.request(target, "tr")
+                self.check_one(target)
+        self.assertEqual(self.ctx.transcriber.transcribe.await_count, 3)
+
+    async def test_overlapping_cached_variants_targets_and_aliases(self):
+        target = self.message(-10)
+        await self.request(target, "tr")
+        self.check_one(target)
+        cfg = self.ctx.config
+        self.ctx.config = replace(cfg, models={**cfg.models, "alias": replace(cfg.model(), alias="alias")})
+        entered, proceed = asyncio.Event(), asyncio.Event()
+        original = self.session.make_request
+
+        async def hold_first(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await asyncio.wait_for(proceed.wait(), 5)
+            return await original(*args, **kwargs)
+
+        with patch.object(self.session, "make_request", side_effect=hold_first):
+            first = asyncio.create_task(self.request(target, "voice"))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                cmd = CommandObject(prefix="/", command="tr", args="alias")
+                await cmd_transcribe(self.message(-10, text="/tr alias", reply=target), cmd, self.ctx, self.bot)
+                self.assertEqual(self.session.calls, [])
+                other = target.model_copy(update={"message_id": 25})
+                await self.request(other, "tr")
+                self.check_one(other)
+                await self.request(target, "tr_raw")
+                self.check_one(target)
+                private = self.message()
+                await self.request(private, "tr")
+                self.check_one(private)
+            finally:
+                proceed.set()
+                await first
+        self.check_one(target)
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+
+    async def test_early_refusals_have_private_codes_and_identical_public_text(self):
+        target = self.message(-10, "PRIVATE_FILE")
+        long_voice = target.voice.model_copy(update={"duration": 901})
+        self.ctx.prices = None
+        with self.assertLogs(level="WARNING") as logs:
+            for msg in (target.model_copy(update={"voice": long_voice}), target):
+                await self.request(msg, "tr")
+                self.check_one(msg, "Не удалось распознать голосовое сообщение.")
+        output = " ".join(logs.output)
+        self.assertIn("stage=validation reason=duration_limit", output)
+        self.assertIn("stage=quote reason=catalog_missing", output)
+        self.assertNotIn("PRIVATE_FILE", output)
+        self.assertNotIn(TEXT, output)
+        self.download_mock.assert_not_called()
+
+    async def test_removed_group_alias_after_restart_skips_auto_until_fixed(self):
+        await self.db.set_group_model(-10, "REMOVED_PRIVATE")
+        await self.db.close()
+        await self.db.open()
+        dp = Dispatcher()
+        self.addAsyncCleanup(dp.storage.close)
+        dp.message.register(media_auto_or_private, F.voice)
+        target = self.message(-10)
+        with self.assertLogs(level="WARNING") as logs:
+            await dp.feed_update(self.bot, Update(update_id=1, message=target), ctx=self.ctx)
+        self.assertIn("stage=model reason=stale_group_alias", str(logs.output))
+        self.assertNotIn("REMOVED_PRIVATE", str(logs.output))
+        self.assertEqual(self.session.calls, [])
+        self.download_mock.assert_not_called()
+        self.assertEqual((await self.db.daily_statistics()).rows, [])
+        self.assertTrue((await self.db.get_group(-10)).auto_enabled)
+        await self.db.set_group_model(-10, self.ctx.config.default_model)
+        await dp.feed_update(self.bot, Update(update_id=2, message=target), ctx=self.ctx)
+        self.check_one(target)
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+
+    async def trf_menu(self, target):
+        msg = self.message(-10, reply=target, text="/trf ?")
+        await cmd_trf(msg, CommandObject(prefix="/", command="trf", args="?"), self.ctx, self.bot)
+        menu = self.session.calls.pop()
+        self.assertNotIn("₽", str(menu))
+        self.assertNotIn("кеш", str(menu).lower())
+        self.assertIsNotNone(menu.reply_markup)
+        button = menu.reply_markup.inline_keyboard[0][0]
+        self.assertEqual(button.text, self.ctx.config.default_model)
+        return CallbackQuery(id="choice", from_user=msg.from_user, chat_instance="chat",
+                             data=button.callback_data,
+                             message=msg.model_copy(update={"message_id": 1})).as_(self.bot)
+
+    async def test_cached_choice_works_while_paused_and_stale(self):
+        from datetime import timedelta
+        from tests.tariff_fixtures import NOW
+        target = self.message(-10)
+        await self.request(target, "voice")
+        self.check_one(target)
+        self.ctx.prices.pause_path.touch()
+        for state in ("unsafe", "stale"):
+            self.assertEqual(self.ctx.prices.status(), state)
+            callback = await self.trf_menu(target)
+            await trf_model_choice(callback, self.ctx, self.bot)
+            self.session.calls.pop(0)  # callback acknowledgement
+            self.check_one(target)
+            self.ctx.prices.pause_path.unlink(missing_ok=True)
+            self.ctx.prices.clock = lambda: NOW + timedelta(days=4)
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+
+    async def test_cache_only_choice_cannot_become_paid_or_follow_remapped_alias(self):
+        target = self.message(-10)
+        provider = self.ctx.config.model().provider_model
+        job = await self.db.create_job(-10, 1, 15, "file", "file", self.ctx.config.default_model, provider)
+        await self.db.complete_paid_job(job, TEXT, 0, 3)
+        self.ctx.prices.pause_path.touch()
+        callback = await self.trf_menu(target)
+        self.ctx.prices.pause_path.unlink()
+        await self.db.db.execute("DELETE FROM transcription_jobs WHERE id=?", (job,))
+        await self.db.db.commit()
+        await trf_model_choice(callback, self.ctx, self.bot)
+        self.download_mock.assert_not_called()
+        self.assertEqual((await self.db.daily_statistics()).rows, [])
+        self.session.calls.clear()
+        callback = await self.trf_menu(target)
+        cfg = self.ctx.config
+        changed = replace(cfg.model(), provider_model="synthetic/remapped")
+        self.ctx.config = replace(cfg, models={cfg.default_model: changed})
+        self.ctx.prices = catalog(self.path.parent / "remapped.json", [changed.provider_model])
+        await trf_model_choice(callback, self.ctx, self.bot)
+        self.download_mock.assert_not_called()
+        self.ctx.transcriber.transcribe.assert_not_called()
+
+    async def test_silent_auto_decline_does_not_consume_manual_request(self):
+        target = self.message(-10)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def no_group_balance(*args):
+            entered.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return {"free_atoms": 0, "extra_atoms": 0}
+
+        with patch.object(self.db, "money_balance", side_effect=no_group_balance):
+            auto = asyncio.create_task(self.request(target, "voice"))
+            await asyncio.wait_for(entered.wait(), 5)
+            manual = asyncio.create_task(self.request(target, "tr"))
+            release.set()
+            await asyncio.gather(auto, manual)
+        self.check_one(target)
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+        self.assertEqual(self.ctx.voice_replies, {})
+
+    async def test_cached_choice_revocation_after_menu(self):
+        target = self.message(-10)
+        await self.request(target, "voice")
+        self.check_one(target)
+        self.ctx.prices.pause_path.touch()
+        callback = await self.trf_menu(target)
+        await self.db.set_extended_audio(1, False, 1)
+        await trf_model_choice(callback, self.ctx, self.bot)
+        self.assertFalse(any(isinstance(m, (SendMessage, SendDocument)) for m in self.session.calls))
+        self.ctx.transcriber.transcribe.assert_awaited_once()

@@ -26,7 +26,7 @@ from aiogram.types import (
 from .access_ui import (admin_callback, decision_keyboard, entry_keyboard, home_keyboard,
                         keyboard, notify_access_result, notify_request, remove_decision_buttons,
                         request_keyboard, request_text, show_page)
-from .config import AppConfig
+from .config import AppConfig, ModelConfig
 from .db import Database, AccessRequest
 from .media import MediaRef, download_media_to_temp, extract_media, guess_audio_format
 from .stt_routerai import RouterAITranscriber
@@ -51,6 +51,7 @@ class AppContext:
     prices: PriceCatalog | None = None
     audio_preparer: Any = prepare_audio
     audio_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
+    voice_replies: dict[tuple[int, int, str, bool], asyncio.Future[bool]] = field(default_factory=dict)
 
 
 router = Router()
@@ -139,34 +140,39 @@ async def check_access_for_transcription(message: Message, ctx: AppContext, bot:
     return False
 
 
-def pick_model_alias(message: Message, command: CommandObject | None, ctx: AppContext) -> str:
-    if command and command.args:
-        maybe_alias = command.args.strip().split()[0]
-        if maybe_alias in ctx.config.models:
-            return maybe_alias
-    # Group model is handled by caller when available. This fallback is for private chats.
-    return ctx.config.default_model
-
-
-async def resolve_model_alias(message: Message, command: CommandObject | None, ctx: AppContext) -> str:
-    if command and command.args:
-        maybe_alias = command.args.strip().split()[0]
-        if maybe_alias in ctx.config.models:
-            return maybe_alias
+async def resolve_model_alias(message: Message, command: CommandObject | None, ctx: AppContext) -> str | None:
+    explicit = (command.args or "").strip() if command else ""
+    if explicit:
+        return explicit if explicit in ctx.config.models else None
     if is_group_chat(message):
         group = await ctx.db.get_group(message.chat.id)
-        if group and group.default_model in ctx.config.models:
-            return group.default_model  # type: ignore[return-value]
+        if group and group.default_model:
+            return group.default_model if group.default_model in ctx.config.models else None
     return ctx.config.default_model
 
 
-def validate_media(media: MediaRef, ctx: AppContext) -> str | None:
+def voice_rejection(stage: str, reason: str) -> None:
+    # Only internal codes belong in the operator log. No media or external strings.
+    logging.warning("voice_rejected stage=%s reason=%s", stage, reason)
+
+
+def quote_rejection(estimate: Estimate) -> str:
+    if estimate.reason == "paid-requests-paused":
+        return "paused"
+    if estimate.reason == "catalog-service-missing":
+        return "catalog_missing"
+    if estimate.status in {"stale", "unavailable", "unsafe", "unpriced", "incompatible"}:
+        return estimate.status
+    return "no_route"
+
+
+def validate_media(media: MediaRef, ctx: AppContext) -> tuple[str, str] | None:
     if media.duration is not None and media.duration > ctx.config.max_audio_seconds:
-        return f"Аудио слишком длинное: {media.duration} сек. Лимит: {ctx.config.max_audio_seconds} сек."
+        return "duration_limit", f"Аудио слишком длинное: {media.duration} сек. Лимит: {ctx.config.max_audio_seconds} сек."
     if media.file_size is not None:
         max_bytes = min(ctx.config.max_file_mb,20) * 1024 * 1024
         if media.file_size > max_bytes:
-            return f"Файл слишком большой: {media.file_size // 1024 // 1024} МБ. Лимит: {max_bytes // 1024 // 1024} МБ."
+            return "size_limit", f"Файл слишком большой: {media.file_size // 1024 // 1024} МБ. Лимит: {max_bytes // 1024 // 1024} МБ."
     return None
 
 
@@ -198,15 +204,54 @@ async def transcribe_message_media(
     raw: bool = False,
     extended: bool = False,
     media_ref: MediaRef | None = None,
+    cache_only: bool = False,
 ) -> None:
     media = media_ref if extended and media_ref else extract_media(target_message,extended=extended)
     if extended and not await ctx.db.extended_audio_allowed(message.from_user.id if message.from_user else None):
+        if media and media.kind == "voice":
+            voice_rejection("access", "extended_denied")
         await message.answer('Для /trf требуется отдельное личное разрешение администратора.')
         return
     if not media:
         await message.answer("В сообщении нет голосового сообщения Telegram. Используйте /tr в ответ на голосовое.")
         return
 
+    if model_alias not in ctx.config.models:
+        voice_rejection("model", "stale_group_alias" if require_auto else "unknown_alias")
+        if not require_auto:
+            await message.answer("Неизвестная модель. Уточните её имя перед повторным запросом.")
+        return
+
+    model_cfg = ctx.config.model(model_alias)
+    key = (message.chat.id, target_message.message_id, model_cfg.provider_model, raw)
+    claim = None
+    if media.kind == "voice":
+        # Single polling loop. A concurrent manual request can still proceed
+        # if auto silently declines before taking the reservation.
+        while key in ctx.voice_replies:
+            if await asyncio.shield(ctx.voice_replies[key]):
+                return
+        claim = asyncio.get_running_loop().create_future()
+        ctx.voice_replies[key] = claim
+        if not require_auto:
+            claim.set_result(True)
+    try:
+        await _process_media(message, target_message, ctx, bot, media, model_alias, model_cfg,
+                             require_auto=require_auto, raw=raw, extended=extended,
+                             cache_only=cache_only, claim=claim)
+    finally:
+        if claim is not None:
+            del ctx.voice_replies[key]
+            if not claim.done():
+                claim.set_result(False)
+
+
+async def _process_media(
+    message: Message, target_message: Message, ctx: AppContext, bot: Bot,
+    media: MediaRef, model_alias: str, model_cfg: ModelConfig, *,
+    require_auto: bool, raw: bool, extended: bool, cache_only: bool,
+    claim: asyncio.Future[bool] | None,
+) -> None:
     voice = media.kind == "voice"
 
     async def report_failure(other_message: str) -> None:
@@ -218,17 +263,21 @@ async def transcribe_message_media(
 
     validation_error = validate_media(media, ctx)
     if validation_error:
+        code, explanation = validation_error
+        if voice:
+            voice_rejection("validation", code)
         if not require_auto:
-            await report_failure(validation_error)
+            await report_failure(explanation)
         return
 
-    model_cfg = ctx.config.model(model_alias)
     cached = await ctx.db.cached_transcript(media.file_unique_id, model_alias, model_cfg.provider_model)
     if cached:
         text = str(cached["transcript"])
         if not raw and ctx.config.formatter.enabled and cached.get('formatter_signature') == ctx.config.formatter.signature:
             text = cached.get('formatted_transcript') or text
         if voice:
+            if claim is not None and not claim.done():
+                claim.set_result(True)
             await send_voice_reply(message, target_message.message_id, text)
             return
         prefix = f"Расшифровка из кеша · модель: {model_alias}\n\n"
@@ -238,16 +287,26 @@ async def transcribe_message_media(
             first = False
         return
 
+    if cache_only:
+        if voice:
+            voice_rejection("selection", "saved_result_missing")
+        await report_failure("Результат недоступен. Откройте меню заново.")
+        return
+
     def quote():
         return (ctx.prices.estimate_audio(model_cfg.provider_model, ctx.config.max_audio_seconds + 1)
                 if ctx.prices else Estimate("unavailable", "catalog-service-missing"))
 
     if not require_auto and (message.from_user is None or getattr(message.from_user,'is_bot',False) or getattr(message,'sender_chat',None) is not None):
+        if voice:
+            voice_rejection("access", "sender_unknown")
         await report_failure('Для личного списания требуется достоверный пользователь Telegram.')
         return
 
     estimate = quote()
     if not estimate.available:
+        if voice:
+            voice_rejection("quote", quote_rejection(estimate))
         if not require_auto:
             await report_failure("Новый платный запрос недоступен: нет безопасной проверенной оценки стоимости (" + tariff_status(estimate.status) + "). Кеш остаётся доступен.")
         return
@@ -256,8 +315,10 @@ async def transcribe_message_media(
         try:
             balance = await ctx.db.money_balance('group', message.chat.id)
             if balance['free_atoms'] + balance['extra_atoms'] < to_atoms(estimate.max_rub, rub=True):
+                voice_rejection("budget", "insufficient_group_balance")
                 return
         except MoneyError:
+            voice_rejection("budget", "group_balance_unavailable")
             return
     elif not voice:
         await message.answer(f"Распознаю аудио моделью {model_alias}…", reply_to_message_id=target_message.message_id)
@@ -290,10 +351,14 @@ async def transcribe_message_media(
             require_extended=extended,
         )
         if reason:
+            if voice:
+                voice_rejection("reservation", "denied")
             await ctx.db.fail_job(job_id, reason)
             if not require_auto:
                 await report_failure(reason)
             return
+        if claim is not None and not claim.done():
+            claim.set_result(True)
         if ctx.audio_slots.locked():
             raise MoneyError('Бот занят подготовкой аудио. Повторите позже.')
         await ctx.audio_slots.acquire()
@@ -307,6 +372,8 @@ async def transcribe_message_media(
         slot_owned = False
         estimate = quote()
         if not estimate.available or not estimate.providers:
+            if voice:
+                voice_rejection("before_send", quote_rejection(estimate))
             await ctx.db.fail_job(job_id, "TariffUnavailable")
             await ctx.db.release_financial_not_sent(job_id)
             if not require_auto:
@@ -337,20 +404,25 @@ async def transcribe_message_media(
         # Additional paid formatting requires its own atomic monetary reserve (#20).
         # Until then persist and return STT directly, including when legacy config
         # still enables formatter. Existing formatted cache remains free to read.
-        await ctx.db.record_financial_response(job_id, result)
-        completed = True
-        details = GenerationCost('unavailable')
-        identity = generation_id(getattr(result,'generation_id',None))
-        if identity:
-            details = await ctx.transcriber.generation_cost(identity,model_cfg.provider_model)
-        await ctx.db.finalize_financial_response(job_id,details)
-        financial = await ctx.db.financial_call(job_id)
-        if financial and financial['state']=='overrun':
+        async def notify_overrun():
             for destination in await ctx.db.admin_private_chats():
-                if destination <= 0:
-                    continue
-                with contextlib.suppress(Exception):
-                    await bot.send_message(destination,'Расход превысил резерв. Модель приостановлена: '+model_cfg.provider_model+'. Задание: '+job_id)
+                if destination > 0:
+                    with contextlib.suppress(Exception):
+                        await bot.send_message(destination, 'Расход превысил резерв. Модель приостановлена: '
+                                               + model_cfg.provider_model + '. Задание: ' + job_id)
+
+        early_overrun = await ctx.db.record_financial_response(job_id, result)
+        completed = True
+        if early_overrun:
+            await notify_overrun()
+        details = GenerationCost('unavailable')
+        identity = generation_id(getattr(result, 'generation_id', None))
+        if identity:
+            details = await ctx.transcriber.generation_cost(identity, model_cfg.provider_model)
+        await ctx.db.finalize_financial_response(job_id, details)
+        financial = await ctx.db.financial_call(job_id)
+        if not early_overrun and financial and financial['state'] == 'overrun':
+            await notify_overrun()
 
         if voice:
             await send_voice_reply(message, target_message.message_id, output_text)
@@ -611,6 +683,10 @@ async def cmd_transcribe(message: Message, command: CommandObject, ctx: AppConte
     if not await check_access_for_transcription(message, ctx, bot):
         return
     model_alias = await resolve_model_alias(message, command, ctx)
+    if model_alias is None:
+        voice_rejection("model", "unknown_alias")
+        await message.answer("Неизвестная модель. Уточните её имя перед повторным запросом.")
+        return
     if command and command.command == 'tr_raw':
         await transcribe_message_media(message, target, ctx, bot, model_alias, raw=True)
     else:
@@ -636,15 +712,18 @@ async def cmd_trf(message: Message, command: CommandObject, ctx: AppContext, bot
         voice_menu = media is not None and media.kind == 'voice'
         for alias,model in ctx.config.models.items():
             estimate=ctx.prices.estimate_audio(model.provider_model,ctx.config.max_audio_seconds+1) if ctx.prices else Estimate('unavailable')
+            cached = voice_menu and await ctx.db.cached_transcript(media.file_unique_id, alias, model.provider_model)
             if voice_menu:
-                label = alias if estimate.available else f'{alias} (недоступна)'
+                label = alias if cached or estimate.available else f'{alias} (недоступна)'
             elif estimate.available:
                 label = f'{alias}: до {estimate.max_rub:f} ₽'
             else:
                 label = f'{alias}: стоимость недоступна ({estimate.status})'
             rows.append(label)
-            if media is not None and estimate.available:
-                token=await ctx.db.create_trf_choice(user.id,message.chat.id,target.message_id,alias,media)
+            if media is not None and (cached or estimate.available):
+                token = await ctx.db.create_trf_choice(
+                    user.id, message.chat.id, target.message_id, alias, media,
+                    provider_model=model.provider_model, cache_only=bool(cached))
                 tokens.append(token);buttons.append([(label,'trfm:'+token)])
         heading = ('Выбор модели для голосового сообщения' if voice_menu else
                    'Модели /trf. Предварительный резерв рассчитан на предельную длительность:')
@@ -657,9 +736,15 @@ async def cmd_trf(message: Message, command: CommandObject, ctx: AppContext, bot
         await message.answer('Используйте /trf [модель] в ответ на voice, audio или документ с аудио. В личке можно добавить /trf в подпись файла.')
         return
     if args and args not in ctx.config.models:
+        if target.voice:
+            voice_rejection("model", "unknown_alias")
         await message.answer('Неизвестная модель. Доступные варианты: /trf ? в ответ на файл.')
         return
     alias=args or await resolve_model_alias(message,None,ctx)
+    if alias is None:
+        voice_rejection("model", "stale_group_alias")
+        await message.answer("Неизвестная модель. Уточните её имя перед повторным запросом.")
+        return
     await transcribe_message_media(message,target,ctx,bot,alias,extended=True)
 
 
@@ -671,14 +756,15 @@ async def trf_model_choice(callback: CallbackQuery, ctx: AppContext, bot: Bot) -
                                        callback.message.chat.id,callback.message.message_id)
     if row is None:
         await callback.answer('Это чужая, использованная или просроченная кнопка.');return
-    alias,target_id,media=row
-    if alias not in ctx.config.models:
+    alias, target_id, media, provider_model, cache_only = row
+    if alias not in ctx.config.models or ctx.config.model(alias).provider_model != provider_model:
         await callback.answer('Модель недоступна. Откройте новое меню.');return
     caller=callback.message.model_copy(update={'from_user':callback.from_user,'sender_chat':None})
     if not await check_access_for_transcription(caller,ctx,bot):
         await callback.answer('Доступ недоступен.');return
     await callback.answer()
-    await transcribe_message_media(caller,SimpleNamespace(message_id=target_id),ctx,bot,alias,extended=True,media_ref=media)
+    await transcribe_message_media(caller, SimpleNamespace(message_id=target_id), ctx, bot, alias,
+                                   extended=True, media_ref=media, cache_only=cache_only)
 
 
 @router.message(F.voice)

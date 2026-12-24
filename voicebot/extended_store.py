@@ -39,11 +39,13 @@ class ExtendedStore:
                                (admin_id,'extended-audio',user_id,str(user_id),json.dumps({'allowed':allowed}),now))
             return True
 
-    async def create_trf_choice(self, owner, chat, target, alias, media, *, at=None):
+    async def create_trf_choice(self, owner, chat, target, alias, media, *, provider_model=None, cache_only=False, at=None):
         now=aware(at or datetime.now(timezone.utc))
         token=secrets.token_hex(10)
         data=asdict(media)
         if data['file_name']:data['file_name']=data['file_name'][:200]
+        # Persist the actual model and the free-only restriction with the one-use intent.
+        data = {"media": data, "provider_model": provider_model, "cache_only": cache_only}
         async with self.access_transaction() as conn:
             permission=await (await conn.execute('SELECT revision,trf_allowed FROM private_users WHERE user_id=?',(owner,))).fetchone()
             if not permission or not permission['trf_allowed']:raise ValueError('Extended permission required')
@@ -66,4 +68,8 @@ class ExtendedStore:
             permission=await (await conn.execute('SELECT revision FROM private_users WHERE user_id=?',(owner,))).fetchone()
             if permission[0]!=row['permission_revision']:return None
             await conn.execute('UPDATE trf_choices SET used=1 WHERE token=?',(token,))
-            return row['model_alias'],row['target_message_id'],MediaRef(**json.loads(row['media_json']))
+            data = json.loads(row['media_json'])
+            if 'media' not in data or type(data.get('cache_only')) is not bool:
+                return None  # Pre-upgrade buttons lack the model binding.
+            return (row['model_alias'], row['target_message_id'], MediaRef(**data['media']),
+                    data.get('provider_model'), data['cache_only'])

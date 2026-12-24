@@ -233,3 +233,66 @@ class FinancialTests(unittest.IsolatedAsyncioTestCase):
         await self.db.set_group_auto(-10,True)
         self.assertIsNotNone((await self.reserve('manual-empty',chat=-10))[1])
         self.assertIsNone((await self.reserve('auto-funded',chat=-10,auto=True))[1])
+
+    async def test_retry_preserves_prior_evidence_reserve_and_limit(self):
+        for state, remote, used in (("mismatch", "0.3", 1), ("overrun", "11", 12)):
+            with self.subTest(state=state):
+                job, reason = await self.reserve(state)
+                self.assertIsNone(reason)
+                await self.response(job, "0.2", GenerationCost("verified", Decimal(remote)))
+                before = await self.call_row(job)
+                self.assertEqual(before["state"], state)
+                for new in (GenerationCost("unavailable"), GenerationCost("mismatch"),
+                            GenerationCost("verified", Decimal("0.2"))):
+                    client = SimpleNamespace(generation_cost=AsyncMock(return_value=new))
+                    after = await self.db.reconcile_financial_call(job, client)
+                    self.assertEqual(after, before)
+                    stats = await self.db.daily_statistics()
+                    self.assertEqual(stats.states[state], 1)
+                    self.assertEqual(stats.used_atoms, to_atoms(used, rub=True))
+                    self.assertEqual(stats.rows[0]["known_cost_rub"], 0)
+                    self.assertEqual((await self.db.money_balance("user", 1))["held_atoms"],
+                                     to_atoms(1 if state == "mismatch" else 2, rub=True))
+
+    async def test_retry_preserves_identity_conflict_without_generation_amount(self):
+        job, _ = await self.reserve()
+        await self.response(job, "0.2", GenerationCost("mismatch"))
+        await self.db.finalize_financial_response(job, GenerationCost("unavailable"))
+        self.assertEqual((await self.call_row(job))["state"], "mismatch")
+        self.assertEqual((await self.db.daily_statistics()).used_atoms, to_atoms(1, rub=True))
+
+    async def test_unrepresentable_reported_overrun_blocks_all_models(self):
+        job, _ = await self.reserve()
+        await self.db.mark_financial_sending(job, self.quote, True)
+        result = SimpleNamespace(text="synthetic", cost=Decimal("10000001"), duration_seconds=2)
+        await self.db.record_financial_response(job, result)
+        self.assertIsNone((await self.db.daily_statistics()).used_atoms)
+        await self.db.interrupt_financial_call(job)
+        await self.db.recover_financial_calls()
+        await self.db.finalize_financial_response(job, GenerationCost("verified", Decimal("0.2")))
+        row = await self.call_row(job)
+        self.assertEqual((row["state"], row["provider_atoms"]), ("overrun", None))
+        self.assertIsNotNone((await self.reserve("other", provider="other/model"))[1])
+        self.assertEqual((await self.db.daily_statistics()).frozen, ["synthetic/asr"])
+
+    async def test_recovery_upgrades_interrupted_overrun_from_previous_release(self):
+        job, _ = await self.reserve()
+        await self.db.mark_financial_sending(job, self.quote, True)
+        await self.db.db.execute("UPDATE financial_calls SET state='unknown',usage_rub='8' WHERE job_id=?", (job,))
+        await self.db.db.commit()
+        await self.db.recover_financial_calls()
+        await self.db.recover_financial_calls()
+        stats = await self.db.daily_statistics()
+        self.assertEqual((stats.states, stats.used_atoms), ({"overrun": 1}, to_atoms(8, rub=True)))
+        self.assertIsNotNone((await self.reserve("other"))[1])
+
+    async def test_conflict_cannot_be_erased_by_a_later_higher_matching_price(self):
+        job, _ = await self.reserve()
+        await self.response(job, "0.3", GenerationCost("verified", Decimal("0.2")))
+        await self.db.finalize_financial_response(job, GenerationCost("verified", Decimal("0.3")))
+        row = await self.call_row(job)
+        self.assertEqual((row["state"], row["generation_rub"]), ("mismatch", "0.2"))
+        await self.db.finalize_financial_response(job, GenerationCost("verified", Decimal("12")))
+        row = await self.call_row(job)
+        self.assertEqual((row["state"], row["generation_rub"]), ("overrun", "12"))
+        self.assertEqual((await self.db.daily_statistics()).used_atoms, to_atoms(12, rub=True))

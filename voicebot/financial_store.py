@@ -95,10 +95,11 @@ class FinancialStore:
         row=await (await self.db.execute('SELECT * FROM financial_calls WHERE job_id=?',(job_id,))).fetchone()
         return dict(row) if row else None
 
-    async def financial_diagnostics(self):
-        day=datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
-        rows=await (await self.db.execute("SELECT state,COUNT(*) AS count FROM financial_calls WHERE created_at>=? AND state!='legacy' GROUP BY state",(day,))).fetchall()
-        frozen=await (await self.db.execute('SELECT provider_model FROM frozen_models ORDER BY created_at LIMIT 10')).fetchall()
+    async def financial_diagnostics(self, *, conn=None, at=None):
+        conn = conn if conn is not None else self.db
+        day=(at or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
+        rows=await (await conn.execute("SELECT state,COUNT(*) AS count FROM financial_calls WHERE created_at>=? AND state!='legacy' GROUP BY state",(day,))).fetchall()
+        frozen=await (await conn.execute('SELECT provider_model FROM frozen_models ORDER BY created_at LIMIT 10')).fetchall()
         return {row['state']:row['count'] for row in rows},[row[0] for row in frozen]
 
     async def mark_financial_sending(self, job_id, quote, allow_private_admins):

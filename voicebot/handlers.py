@@ -13,7 +13,10 @@ from aiogram.enums import ChatType, ChatMemberStatus
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
+    LinkPreviewOptions,
+    ReplyParameters,
     ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -30,7 +33,7 @@ from .stt_routerai import RouterAITranscriber
 from .stt_routerai import ProviderCallError
 from .provider_costs import GenerationCost, generation_id
 from .money import to_atoms, MoneyError
-from decimal import Decimal, localcontext
+from .stats import stats_text
 from .formatter import RouterAIFormatter
 from .tariffs import PriceCatalog, Estimate
 from .diagnostics import about_text, system_text
@@ -167,6 +170,24 @@ def validate_media(media: MediaRef, ctx: AppContext) -> str | None:
     return None
 
 
+async def send_voice_reply(message: Message, target_id: int, text: str) -> None:
+    """One Telegram request, even on an ambiguous delivery failure."""
+    reply = ReplyParameters(message_id=target_id, allow_sending_without_reply=False)
+    try:
+        if not text.strip():
+            text = "Не удалось разобрать речь."
+        if len(text) <= 4096:
+            await message.answer(text, reply_parameters=reply, parse_mode=None,
+                                 link_preview_options=LinkPreviewOptions(is_disabled=True))
+        else:
+            document = BufferedInputFile(text.encode("utf-8"), filename="transcript.txt")
+            await message.answer_document(document, reply_parameters=reply)
+    except Exception as exc:
+        # A timeout can follow successful delivery. Never send a fallback or
+        # expose Telegram's error payload. The saved transcript stays usable.
+        logging.error("Не удалось доставить ответ на голосовое (%s)", type(exc).__name__)
+
+
 async def transcribe_message_media(
     message: Message,
     target_message: Message,
@@ -186,10 +207,19 @@ async def transcribe_message_media(
         await message.answer("В сообщении нет голосового сообщения Telegram. Используйте /tr в ответ на голосовое.")
         return
 
+    voice = media.kind == "voice"
+
+    async def report_failure(other_message: str) -> None:
+        if voice:
+            await send_voice_reply(message, target_message.message_id,
+                                   "Не удалось распознать голосовое сообщение.")
+        else:
+            await message.answer(other_message)
+
     validation_error = validate_media(media, ctx)
     if validation_error:
         if not require_auto:
-            await message.answer(validation_error)
+            await report_failure(validation_error)
         return
 
     model_cfg = ctx.config.model(model_alias)
@@ -198,6 +228,9 @@ async def transcribe_message_media(
         text = str(cached["transcript"])
         if not raw and ctx.config.formatter.enabled and cached.get('formatter_signature') == ctx.config.formatter.signature:
             text = cached.get('formatted_transcript') or text
+        if voice:
+            await send_voice_reply(message, target_message.message_id, text)
+            return
         prefix = f"Расшифровка из кеша · модель: {model_alias}\n\n"
         first = True
         for part in chunks(text):
@@ -210,13 +243,13 @@ async def transcribe_message_media(
                 if ctx.prices else Estimate("unavailable", "catalog-service-missing"))
 
     if not require_auto and (message.from_user is None or getattr(message.from_user,'is_bot',False) or getattr(message,'sender_chat',None) is not None):
-        await message.answer('Для личного списания требуется достоверный пользователь Telegram.')
+        await report_failure('Для личного списания требуется достоверный пользователь Telegram.')
         return
 
     estimate = quote()
     if not estimate.available:
         if not require_auto:
-            await message.answer("Новый платный запрос недоступен: нет безопасной проверенной оценки стоимости (" + tariff_status(estimate.status) + "). Кеш остаётся доступен.")
+            await report_failure("Новый платный запрос недоступен: нет безопасной проверенной оценки стоимости (" + tariff_status(estimate.status) + "). Кеш остаётся доступен.")
         return
 
     if require_auto:
@@ -226,7 +259,7 @@ async def transcribe_message_media(
                 return
         except MoneyError:
             return
-    else:
+    elif not voice:
         await message.answer(f"Распознаю аудио моделью {model_alias}…", reply_to_message_id=target_message.message_id)
 
     job_id = await ctx.db.create_job(
@@ -259,7 +292,7 @@ async def transcribe_message_media(
         if reason:
             await ctx.db.fail_job(job_id, reason)
             if not require_auto:
-                await message.answer(reason)
+                await report_failure(reason)
             return
         if ctx.audio_slots.locked():
             raise MoneyError('Бот занят подготовкой аудио. Повторите позже.')
@@ -277,7 +310,7 @@ async def transcribe_message_media(
             await ctx.db.fail_job(job_id, "TariffUnavailable")
             await ctx.db.release_financial_not_sent(job_id)
             if not require_auto:
-                await message.answer("Проверенная стоимость стала недоступна; платный запрос остановлен.")
+                await report_failure("Проверенная стоимость стала недоступна; платный запрос остановлен.")
             return
         providers = estimate.providers
 
@@ -314,9 +347,14 @@ async def transcribe_message_media(
         financial = await ctx.db.financial_call(job_id)
         if financial and financial['state']=='overrun':
             for destination in await ctx.db.admin_private_chats():
+                if destination <= 0:
+                    continue
                 with contextlib.suppress(Exception):
                     await bot.send_message(destination,'Расход превысил резерв. Модель приостановлена: '+model_cfg.provider_model+'. Задание: '+job_id)
 
+        if voice:
+            await send_voice_reply(message, target_message.message_id, output_text)
+            return
         meta = f"Расшифровка · модель: {model_alias}"
         if result.duration_seconds is not None:
             meta += f" · {result.duration_seconds:.1f} сек"
@@ -350,8 +388,11 @@ async def transcribe_message_media(
         if not released:
             await ctx.db.interrupt_financial_call(job_id,getattr(exc,'generation_id',None))
         logging.error('Ошибка задания распознавания: %s', type(exc).__name__)
-        if not require_auto or (not released and not isinstance(exc,(MoneyError,AudioError))):
-            await message.answer(str(exc) if isinstance(exc,(MoneyError,AudioError)) else 'Не удалось завершить распознавание. Администратор может проверить состояние задания; платный вызов автоматически не повторяется.')
+        if voice and completed:
+            # The transcript was saved before the separate cost reconciliation.
+            await send_voice_reply(message, target_message.message_id, output_text)
+        elif not require_auto or (not released and not isinstance(exc,(MoneyError,AudioError))):
+            await report_failure(str(exc) if isinstance(exc,(MoneyError,AudioError)) else 'Не удалось завершить распознавание. Администратор может проверить состояние задания; платный вызов автоматически не повторяется.')
     finally:
         if slot_owned:
             ctx.audio_slots.release()
@@ -411,33 +452,16 @@ async def cmd_system(message: Message, ctx: AppContext) -> None:
 
 
 @router.message(Command("stats"))
-async def cmd_stats(message: Message, ctx: AppContext) -> None:
+async def cmd_stats(message: Message, ctx: AppContext, command: CommandObject | None = None) -> None:
     if not await require_admin(message, ctx):
         return
-    rows = await ctx.db.usage_today()
-    calls = sum(row['calls'] for row in rows)
-    minutes = sum(row['seconds'] for row in rows) / 60
-    known = sum(row['known_cost'] for row in rows)
-    with localcontext() as decimal_context:
-        decimal_context.prec=500
-        exact_known=sum((row['known_cost_rub'] for row in rows),Decimal(0))
-    unknown = sum(row['unknown_cost'] for row in rows)
-    limits = ctx.config.budget
-    # Legacy REAL figures remain visibly separate from exact new RUB accounting.
-    lines = [f'За сутки UTC: {calls} новых попыток; зарезервировано {minutes:g} мин из {limits.daily_minutes_total}.',
-             f'Точный подтверждённый расход: {exact_known:f} ₽; ожидают сверки: {unknown}.',
-             f'Историческая оценка прежнего учёта: {known:g}.',
-             f'Лимиты минут: чат {limits.daily_minutes_chat}, человек {limits.daily_minutes_user}.',
-             f'Запросов в минуту: чат {limits.requests_per_minute_chat}, человек {limits.requests_per_minute_user}.']
-    lines.append(ctx.prices.summary() if ctx.prices else "Тарифы: unavailable; денежный каталог не подключён.")
-    financial_states,frozen=await ctx.db.financial_diagnostics()
-    lines.append(f"Общий денежный предел новых вызовов: {ctx.config.money.global_daily_rub} ₽ за сутки UTC.")
-    lines.append(f"Ожидают финансовой сверки: {financial_states.get('unknown',0)}; расхождения: {financial_states.get('mismatch',0)}; перерасходы: {financial_states.get('overrun',0)}.")
-    if frozen:lines.append('Модели приостановлены: '+', '.join(frozen))
-    for row in rows:
-        lines.append(f"Чат {row['chat_id']}, модель {row['model_alias']}: {row['calls']} попыток, {row['seconds']/60:g} мин.")
-    for part in chunks('\n'.join(lines)):
-        await message.answer(part)
+    args = (command.args or "").strip().casefold() if command else ""
+    if args not in {"", "details"}:
+        await message.answer("Используйте /stats или /stats details.")
+        return
+    report = await ctx.db.daily_statistics()
+    for part in chunks(stats_text(report, ctx.config, ctx.prices, details=bool(args))):
+        await message.answer(part, parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 @router.message(Command("status"))
@@ -609,14 +633,22 @@ async def cmd_trf(message: Message, command: CommandObject, ctx: AppContext, bot
     if args=='?':
         rows=[];buttons=[];tokens=[]
         media=extract_media(target,extended=True) if target else None
+        voice_menu = media is not None and media.kind == 'voice'
         for alias,model in ctx.config.models.items():
             estimate=ctx.prices.estimate_audio(model.provider_model,ctx.config.max_audio_seconds+1) if ctx.prices else Estimate('unavailable')
-            label=f'{alias}: до {estimate.max_rub:f} ₽' if estimate.available else f'{alias}: стоимость недоступна ({estimate.status})'
+            if voice_menu:
+                label = alias if estimate.available else f'{alias} (недоступна)'
+            elif estimate.available:
+                label = f'{alias}: до {estimate.max_rub:f} ₽'
+            else:
+                label = f'{alias}: стоимость недоступна ({estimate.status})'
             rows.append(label)
             if media is not None and estimate.available:
                 token=await ctx.db.create_trf_choice(user.id,message.chat.id,target.message_id,alias,media)
                 tokens.append(token);buttons.append([(label,'trfm:'+token)])
-        sent=await message.answer('Модели /trf. Предварительный резерв рассчитан на предельную длительность:\n'+'\n'.join(rows)+
+        heading = ('Выбор модели для голосового сообщения' if voice_menu else
+                   'Модели /trf. Предварительный резерв рассчитан на предельную длительность:')
+        sent=await message.answer(heading+'\n'+'\n'.join(rows)+
                                   ('\nОтветьте командой /trf ? на аудио для выбора.' if target is None else ''),
                                   reply_markup=keyboard(buttons) if buttons else None)
         if tokens:await ctx.db.bind_trf_choice(tokens,sent.message_id)

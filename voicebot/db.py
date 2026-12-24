@@ -12,7 +12,8 @@ import aiosqlite
 from .access_store import AccessStore
 from .paid_store import PaidStore
 from .ledger_store import LedgerStore
-from .money import MoneySettings
+from .money import MoneyError, MoneySettings
+from .stats import DailyStatistics
 from .financial_store import FinancialStore
 from .extended_store import ExtendedStore
 from .money_ui_store import MoneyUIStore
@@ -75,6 +76,22 @@ class Database(AccessStore, PaidStore, LedgerStore, FinancialStore, ExtendedStor
         if self.conn is None:
             raise RuntimeError("Database is not open")
         return self.conn
+
+    async def daily_statistics(self) -> DailyStatistics:
+        # Keep all counters on one UTC boundary and one WAL read snapshot.
+        async with aiosqlite.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("BEGIN")
+            at = datetime.now(timezone.utc)
+            day = at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+            rows = await self.usage_today(at, conn=conn)
+            states, frozen = await self.financial_diagnostics(at=at, conn=conn)
+            try:
+                used = await self._financial_global_used(conn, day)
+            except MoneyError:
+                # The same guard blocks new spending on an unrepresentable overrun.
+                used = None
+        return DailyStatistics(at, rows, states, frozen, used)
 
     async def init_schema(self) -> None:
         await self.db.executescript(

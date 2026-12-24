@@ -161,7 +161,7 @@ class PipelineTests(DatabaseCase):
         with patch('voicebot.handlers.download_media_to_temp',new_callable=AsyncMock) as download:
             await transcribe_message_media(message,message,self.ctx,self.bot,self.config.default_model)
         download.assert_not_awaited();self.ctx.transcriber.transcribe.assert_not_awaited()
-        self.assertIn('проверенной оценки',str(message.answer.call_args_list))
+        self.assertEqual(message.answer.await_args.args, ('Не удалось распознать голосовое сообщение.',))
 
     async def test_group_exhaustion_is_silent_and_manual_uses_personal_budget(self):
         self.db.money_settings=MoneySettings(group_monthly_bazariki='0',global_daily_rub='100')
@@ -193,7 +193,8 @@ class PipelineTests(DatabaseCase):
             fresh=self.message(key='fresh')
             await transcribe_message_media(fresh,fresh,self.ctx,self.bot,self.config.default_model)
         download.assert_not_awaited();self.ctx.transcriber.transcribe.assert_not_awaited()
-        self.assertIn('из кеша',str(message.answer.call_args_list))
+        self.assertEqual([call.args for call in message.answer.await_args_list], [('Текст.',), ('Текст.',)])
+        self.assertEqual(fresh.answer.await_args.args, ('Не удалось распознать голосовое сообщение.',))
 
     async def test_expiry_during_download_blocks_before_reservation(self):
         from datetime import timedelta
@@ -291,13 +292,16 @@ class PipelineTests(DatabaseCase):
         async def answer(*args,**kwargs):
             nonlocal attempts
             attempts+=1
-            if attempts==2:
+            if attempts==1:
                 raise RuntimeError('Delivery failed')
         message.answer.side_effect=answer
         with patch('voicebot.handlers.download_media_to_temp',side_effect=self.download):
             await transcribe_message_media(message,message,self.ctx,self.bot,self.config.default_model)
+            self.assertEqual(attempts, 1)
+            self.assertEqual(message.answer.await_args.args, ('Текст.',))
             await transcribe_message_media(message,message,self.ctx,self.bot,self.config.default_model)
         self.ctx.transcriber.transcribe.assert_awaited_once()
+        self.assertEqual(attempts, 2)
         self.assertIsNotNone(await self.db.cached_transcript('unique',self.config.default_model))
 
     async def test_limits_apply_before_download_and_provider(self):
@@ -319,6 +323,6 @@ class PipelineTests(DatabaseCase):
 
     async def test_statistics_are_admin_private_only(self):
         for message in (self.message(user=2),self.message(chat=-10)):
-            with patch.object(self.db,'usage_today',new_callable=AsyncMock) as stats:
+            with patch.object(self.db,'daily_statistics',new_callable=AsyncMock) as stats:
                 await cmd_stats(message,self.ctx)
                 stats.assert_not_awaited()

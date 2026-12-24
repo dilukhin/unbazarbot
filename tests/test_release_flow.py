@@ -100,7 +100,8 @@ class ReleaseFlowTests(unittest.IsolatedAsyncioTestCase):
             await transcribe_message_media(message,message,self.ctx,self.bot,self.config.default_model)
             self.assertEqual(len(self.requests),2);self.assertEqual(len(self.downloads),1)
             self.assertEqual(await self.db.money_balance('user',1,at=observed_at),balance)
-            self.assertIn('из кеша',self.bot.session.calls[-1].text)
+            self.assertEqual([call.text for call in self.bot.session.calls], ['artificial acceptance phrase'] * 2)
+            self.assertTrue(all(call.reply_parameters.message_id == message.message_id for call in self.bot.session.calls))
 
     async def test_trf_revoke_during_real_audio_preparation_refunds_without_provider(self):
         await self.db.set_extended_audio(1,True,1)

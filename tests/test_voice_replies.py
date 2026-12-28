@@ -21,6 +21,7 @@ from voicebot.formatter import FormatterConfig
 from voicebot.handlers import (AppContext, cmd_stats, cmd_transcribe, cmd_trf,
                                media_auto_or_private, trf_model_choice)
 from voicebot.money import MoneySettings, to_atoms
+from voicebot.money_middleware import ExplicitMoneyInteraction
 from voicebot.provider_costs import GenerationCost
 from voicebot.stt_routerai import ProviderCallError
 
@@ -690,4 +691,117 @@ class VoiceReplies(DatabaseCase):
                 self.check_one(target, TEXT if stage == "delivery" else "Не удалось распознать голосовое сообщение.")
         rows = await (await self.db.db.execute("SELECT kind, state FROM financial_calls ORDER BY state")).fetchall()
         self.assertEqual([tuple(r) for r in rows], [("group", "settled"), ("group", "unknown")])
+        self.assertEqual(self.download_mock.await_count, 2)
+
+    async def test_prepared_cleanup_failure_still_removes_source_and_delivers_once(self):
+        target = self.message(-10)
+        source = self.path.parent / "synthetic.ogg"
+        with patch("voicebot.audio_validation.PreparedAudio.close",
+                   side_effect=OSError("PRIVATE", str(source))) as close, self.assertLogs(level="WARNING") as logs:
+            await self.request(target, "tr")
+        close.assert_called_once()
+        self.assertFalse(source.exists())
+        self.check_one(target)
+        self.assertIn("audio_cleanup_failed object=prepared", str(logs.output))
+        self.assertNotIn("PRIVATE", str(logs.output))
+        self.assertNotIn(str(source), str(logs.output))
+        await self.request(target, "tr")
+        self.check_one(target)
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+        self.download_mock.assert_awaited_once()
+        rows = await (await self.db.db.execute("SELECT state,charged_atoms FROM money_reservations")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("settled", to_atoms(self.result.cost, rub=True))])
+
+    async def test_source_cleanup_failure_is_private_and_does_not_cancel_delivery(self):
+        target = self.message(-10)
+        with patch("voicebot.audio_validation.PreparedAudio.close") as close, \
+             patch.object(Path, "unlink", side_effect=PermissionError("PRIVATE_PATH")) as unlink, \
+             self.assertLogs(level="WARNING") as logs:
+            await self.request(target, "voice")
+        close.assert_called_once()
+        unlink.assert_called_once_with(missing_ok=True)
+        self.check_one(target)
+        self.assertIn("audio_cleanup_failed object=source", str(logs.output))
+        self.assertNotIn("PRIVATE_PATH", str(logs.output))
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+
+    async def concurrent_manual(self, target, users, *, pause_at="cached_transcript"):
+        dp = self.dispatcher()
+        dp.message.outer_middleware(ExplicitMoneyInteraction())
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = getattr(self.db, pause_at)
+
+        async def hold_first(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            if not entered.is_set():
+                entered.set()
+                await asyncio.wait_for(release.wait(), 5)
+            return result
+
+        async def send(index, user):
+            command = self.message(-10, text="/tr", reply=target).model_copy(update={
+                "from_user": User(id=user, is_bot=False, first_name="Synthetic"), "message_id": 40 + index})
+            await dp.feed_update(self.bot, Update(update_id=index, message=command), ctx=self.ctx)
+
+        with patch.object(self.db, pause_at, side_effect=hold_first):
+            first = asyncio.create_task(send(1, users[0]))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                for index, user in enumerate(users[1:], 2):
+                    await asyncio.wait_for(send(index, user), 3)
+            finally:
+                release.set()
+                await first
+        self.assertEqual(self.ctx.voice_replies, {})
+
+    async def test_overlapping_personal_payers_in_both_orders(self):
+        await self.db.touch_money_user(1)
+        await self.db.adjust_money("empty", "user", 1, "1000", admin_id=1, period_only=True, debit=True)
+        group_before = await self.db.money_balance("group", -10)
+        for i, users in enumerate(((1, 1, 2), (2, 1)), 1):
+            with self.subTest(users=users):
+                target = self.message(-10, "personal-" + str(i))
+                with patch.object(self.db, "reserve_financial_call", wraps=self.db.reserve_financial_call) as reserve:
+                    await self.concurrent_manual(target, users)
+                self.check_one(target)
+                self.assertEqual([c.kwargs["user_id"] for c in reserve.await_args_list],
+                                 [1, 2] if i == 1 else [2])
+                self.assertEqual(self.ctx.transcriber.transcribe.await_count, i)
+                self.assertEqual(self.download_mock.await_count, i)
+                first = await self.db.money_balance("user", 1)
+                second = await self.db.money_balance("user", 2)
+                group = await self.db.money_balance("group", -10)
+                self.assertEqual((first["free_atoms"], first["held_atoms"], second["held_atoms"]), (0, 0, 0))
+                self.assertEqual(second["free_atoms"], to_atoms(1000) - i * to_atoms(self.result.cost, rub=True))
+                self.assertEqual((group["free_atoms"], group["held_atoms"]), (group_before["free_atoms"], 0))
+        rows = await (await self.db.db.execute("SELECT kind,subject_id,state FROM money_reservations")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("user", 2, "settled")] * 2)
+
+    async def test_reserved_personal_request_never_retries_with_another_payer(self):
+        target = self.message(-10)
+        self.ctx.audio_preparer = AsyncMock(side_effect=AudioError("PRIVATE"))
+        await self.concurrent_manual(target, (1, 2), pause_at="reserve_financial_call")
+        self.check_one(target, "Не удалось распознать голосовое сообщение.")
+        rows = await (await self.db.db.execute("SELECT kind,subject_id,state FROM money_reservations")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("user", 1, "released")])
+        self.assertEqual((await self.db.money_balance("user", 2))["free_atoms"], to_atoms(1000))
+        self.ctx.transcriber.transcribe.assert_not_awaited()
+
+    async def test_each_manual_payer_must_pass_own_rate_and_balance_checks(self):
+        self.ctx.config = replace(self.ctx.config, budget=replace(self.limits, requests_per_minute_user=1))
+        first = self.message(-10, "earlier")
+        await self.request(first, "tr")
+        self.check_one(first)
+        await self.db.touch_money_user(2)
+        await self.db.adjust_money("empty", "user", 2, "1000", admin_id=1, period_only=True, debit=True)
+        target = self.message(-10, "rate-and-balance")
+        await self.concurrent_manual(target, (1, 2, 3))
+        self.check_one(target)
+        rows = await (await self.db.db.execute(
+            "SELECT kind,subject_id,state FROM money_reservations ORDER BY rowid")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("user", 1, "settled"), ("user", 3, "settled")])
+        denied = self.message(-10, "all-denied")
+        await self.concurrent_manual(denied, (1, 2, 3))
+        self.check_one(denied, "Не удалось распознать голосовое сообщение.")
+        self.assertEqual(self.ctx.transcriber.transcribe.await_count, 2)
         self.assertEqual(self.download_mock.await_count, 2)

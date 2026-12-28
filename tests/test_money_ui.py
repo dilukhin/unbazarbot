@@ -20,6 +20,8 @@ from voicebot.db import Database
 from voicebot.handlers import AppContext, cmd_help, cmd_status
 from voicebot.money import MoneySettings, MoneyError, to_atoms, MAX_ATOMS
 from voicebot.paid_store import BudgetLimits
+from voicebot.provider_costs import GenerationCost
+from voicebot.tariffs import Estimate
 from voicebot.money_text import amount, balance_text
 from voicebot.money_ui import (balance_command,balance_callback,money_admin_callback,money_amount,
                                cancel_money_input,helphelp,help_callback,router as money_router)
@@ -225,3 +227,46 @@ class MoneyUITests(unittest.IsolatedAsyncioTestCase):
             await dp.feed_update(self.bot,Update(update_id=4,callback_query=callback),ctx=self.ctx)
             self.assertEqual((await self.db.money_balance('user',2))['extra_atoms'],to_atoms('1.25'))
         finally:await dp.storage.close()
+
+    async def test_history_distinguishes_held_funds_from_late_disputes(self):
+        other = Database(self.db.path, self.db.money_settings)
+        await other.open()
+        self.addAsyncCleanup(other.close)
+        quote = lambda: Estimate("available", max_rub=Decimal("1"))
+        expected = {}
+        for state, remote, label in (("mismatch", "0.3", "проверка расхождения"),
+                                     ("overrun", "11", "проверка перерасхода")):
+            for late in (True, False):
+                key = f"{state}-{late}"
+                model = "synthetic/" + key
+                job = await self.db.create_job(1, 1, 1, key, key, "test", model)
+                reason = await self.db.reserve_financial_call(
+                    quote=quote, provider_model=model, job_id=job, chat_id=1, user_id=1,
+                    private=True, file_unique_id=key, model_alias="test", seconds=1,
+                    limits=BudgetLimits(requests_per_minute_user=10, requests_per_minute_chat=10))
+                self.assertIsNone(reason)
+                await self.db.mark_financial_sending(job, quote, True)
+                await self.db.record_financial_response(job, SimpleNamespace(
+                    text="PRIVATE_TRANSCRIPT", cost=Decimal("0.2"), duration_seconds=1))
+                if late:
+                    await self.db.finalize_financial_response(job)
+                await other.finalize_financial_response(job, GenerationCost("verified", Decimal(remote)))
+                self.assertEqual((await self.db.financial_call(job))["state"], state)
+                expected[job] = (label, late)
+
+        balance = await self.db.money_balance("user", 1)
+        self.assertEqual(balance["held_atoms"], to_atoms(2, rub=True))
+        await balance_callback(self.callback("bal:1:history:0"), self.ctx, self.bot)
+        text = self.session.calls[-1].text
+        self.assertNotIn("PRIVATE_TRANSCRIPT", text)
+        self.assertIn("Расход подтверждён: 20 Б", text)
+        for job, (label, late) in expected.items():
+            with self.subTest(label=label, late=late):
+                line = next(line for line in text.splitlines() if job in line)
+                self.assertIn(label, line)
+                if late:
+                    self.assertIn("ранее списано 0,2 ₽", line)
+                    self.assertNotIn("резерв", line)
+                else:
+                    self.assertIn("резерв 1 ₽", line)
+                    self.assertNotIn("списано", line)

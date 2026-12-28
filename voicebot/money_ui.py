@@ -79,10 +79,18 @@ async def history(message,ctx,kind,subject,page=0,owner=None):
             if call['state']=='not-sent':
                 lines.append(f'{date(call["created_at"])} · {call["provider_model"]}: не отправлен, резерв освобождён.')
                 continue
-            state={'settled':'подтверждён','reserved':'подготовка','sending':'обрабатывается',
-                   'reported':'сверка','overrun':'проверка перерасхода'}.get(call['state'],'ожидает сверки')
-            value=call['final_rub'] if call['state']=='settled' else call['bound_rub']
-            lines.append(f'{date(call["created_at"])} · {call["provider_model"]} · №{call["job_id"][:12]}: {state}, '+('расход ' if call['state']=='settled' else 'резерв ')+str(value)+' ₽')
+            state = {'settled': 'подтверждён', 'reserved': 'подготовка', 'sending': 'обрабатывается',
+                     'reported': 'сверка', 'overrun': 'проверка перерасхода',
+                     'mismatch': 'проверка расхождения'}.get(call['state'], 'ожидает сверки')
+            # A late dispute changes the provider status without reopening the personal hold.
+            if call['final_rub'] is None:
+                detail = f"резерв {call['bound_rub']} ₽"
+            elif call['state'] == 'settled':
+                detail = f"расход {call['final_rub']} ₽"
+            else:
+                charged = str(call['final_rub']).replace('.', ',')
+                detail = f"ранее списано {charged} ₽"
+            lines.append(f'{date(call["created_at"])} · {call["provider_model"]} · №{call["job_id"][:12]}: {state}, {detail}')
     prefix=f'bal:{owner}:history' if owner is not None else f'mu:history:{kind}:{subject}'
     buttons=[]
     nav=[]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -54,9 +55,9 @@ class VoiceRequest:
 
 @dataclass
 class VoiceReply:
-    """One owner in the polling loop, with at most one candidate per funding mode."""
-    manual: VoiceRequest | None = None
-    auto: VoiceRequest | None = None
+    """One delivery owner. Each independently requested payer gets a turn in arrival order."""
+    pending: deque[VoiceRequest] = field(default_factory=deque)
+    seen: set[tuple[bool, int | None, bool, bool]] = field(default_factory=set)
     variants: set[bool] = field(default_factory=set)
     reserved: bool = False
     report_error: bool = False
@@ -65,10 +66,19 @@ class VoiceReply:
 
     def join(self, request: VoiceRequest, raw: bool) -> None:
         self.variants.add(raw)
-        if request.auto:
-            self.auto = self.auto or request
-        else:
-            self.manual = self.manual or request
+        if not request.auto:
+            # Even a late manual join needs an answer if preparation fails.
+            self.report_error = True
+        if self.reserved or self.transcript is not None:
+            return
+
+        user = request.message.from_user
+        payer = request.message.chat.id if request.auto else (user.id if user else None)
+        # A cache-only choice or an extended command cannot stand in for a normal /tr.
+        key = (request.auto, payer, request.extended, request.cache_only)
+        if key not in self.seen:
+            self.seen.add(key)
+            self.pending.append(request)
 
 
 @dataclass
@@ -270,19 +280,17 @@ async def transcribe_message_media(
     try:
         # Only an independently received request can supply the other payer.
         # Once reserved, even a proven pre-send failure must not start another job.
-        for auto in (require_auto, not require_auto):
-            candidate = claim.auto if auto else claim.manual
-            if candidate is None:
-                break
+        while claim.pending:
+            candidate = claim.pending.popleft()
             await _process_media(candidate.message, target_message, ctx, bot, candidate.media,
                                  candidate.model.alias, candidate.model,
-                                 require_auto=auto, raw=raw, extended=candidate.extended,
+                                 require_auto=candidate.auto, raw=raw, extended=candidate.extended,
                                  cache_only=candidate.cache_only, claim=claim)
             if claim.transcript is not None or claim.reserved:
                 break
 
         if claim.transcript is None:
-            if claim.manual or claim.report_error:
+            if claim.report_error:
                 await send_voice_reply(message, target_message.message_id,
                                        "Не удалось распознать голосовое сообщение.")
             return
@@ -520,11 +528,17 @@ async def _process_media(
     finally:
         if slot_owned:
             ctx.audio_slots.release()
+        # Neither cleanup may hide the result or prevent the other cleanup.
         if prepared is not None:
-            prepared.close()
-        if tmp_path:
-            with contextlib.suppress(Exception):
+            try:
+                prepared.close()
+            except Exception:
+                logging.warning("audio_cleanup_failed object=prepared")
+        if tmp_path is not None:
+            try:
                 tmp_path.unlink(missing_ok=True)
+            except Exception:
+                logging.warning("audio_cleanup_failed object=source")
 
 
 @router.message(Command("start"))

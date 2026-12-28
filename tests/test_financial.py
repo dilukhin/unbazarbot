@@ -233,3 +233,182 @@ class FinancialTests(unittest.IsolatedAsyncioTestCase):
         await self.db.set_group_auto(-10,True)
         self.assertIsNotNone((await self.reserve('manual-empty',chat=-10))[1])
         self.assertIsNone((await self.reserve('auto-funded',chat=-10,auto=True))[1])
+
+    async def test_retry_preserves_prior_evidence_reserve_and_limit(self):
+        for state, remote, used in (("mismatch", "0.3", 1), ("overrun", "11", 12)):
+            with self.subTest(state=state):
+                job, reason = await self.reserve(state)
+                self.assertIsNone(reason)
+                await self.response(job, "0.2", GenerationCost("verified", Decimal(remote)))
+                before = await self.call_row(job)
+                self.assertEqual(before["state"], state)
+                for new in (GenerationCost("unavailable"), GenerationCost("mismatch"),
+                            GenerationCost("verified", Decimal("0.2"))):
+                    client = SimpleNamespace(generation_cost=AsyncMock(return_value=new))
+                    after = await self.db.reconcile_financial_call(job, client)
+                    self.assertEqual(after, before)
+                    stats = await self.db.daily_statistics()
+                    self.assertEqual(stats.states[state], 1)
+                    self.assertEqual(stats.used_atoms, to_atoms(used, rub=True))
+                    self.assertEqual(stats.rows[0]["known_cost_rub"], 0)
+                    self.assertEqual((await self.db.money_balance("user", 1))["held_atoms"],
+                                     to_atoms(1 if state == "mismatch" else 2, rub=True))
+
+    async def test_retry_preserves_identity_conflict_without_generation_amount(self):
+        job, _ = await self.reserve()
+        await self.response(job, "0.2", GenerationCost("mismatch"))
+        await self.db.finalize_financial_response(job, GenerationCost("unavailable"))
+        self.assertEqual((await self.call_row(job))["state"], "mismatch")
+        self.assertEqual((await self.db.daily_statistics()).used_atoms, to_atoms(1, rub=True))
+
+    async def test_unrepresentable_reported_overrun_blocks_all_models(self):
+        job, _ = await self.reserve()
+        await self.db.mark_financial_sending(job, self.quote, True)
+        result = SimpleNamespace(text="synthetic", cost=Decimal("10000001"), duration_seconds=2)
+        await self.db.record_financial_response(job, result)
+        self.assertIsNone((await self.db.daily_statistics()).used_atoms)
+        await self.db.interrupt_financial_call(job)
+        await self.db.recover_financial_calls()
+        await self.db.finalize_financial_response(job, GenerationCost("verified", Decimal("0.2")))
+        row = await self.call_row(job)
+        self.assertEqual((row["state"], row["provider_atoms"]), ("overrun", None))
+        self.assertIsNotNone((await self.reserve("other", provider="other/model"))[1])
+        self.assertEqual((await self.db.daily_statistics()).frozen, ["synthetic/asr"])
+
+    async def test_recovery_upgrades_interrupted_overrun_from_previous_release(self):
+        job, _ = await self.reserve()
+        await self.db.mark_financial_sending(job, self.quote, True)
+        await self.db.db.execute("UPDATE financial_calls SET state='unknown',usage_rub='8' WHERE job_id=?", (job,))
+        await self.db.db.commit()
+        await self.db.recover_financial_calls()
+        await self.db.recover_financial_calls()
+        stats = await self.db.daily_statistics()
+        self.assertEqual((stats.states, stats.used_atoms), ({"overrun": 1}, to_atoms(8, rub=True)))
+        self.assertIsNotNone((await self.reserve("other"))[1])
+
+    async def test_conflict_cannot_be_erased_by_a_later_higher_matching_price(self):
+        job, _ = await self.reserve()
+        await self.response(job, "0.3", GenerationCost("verified", Decimal("0.2")))
+        await self.db.finalize_financial_response(job, GenerationCost("verified", Decimal("0.3")))
+        row = await self.call_row(job)
+        self.assertEqual((row["state"], row["generation_rub"]), ("mismatch", "0.2"))
+        await self.db.finalize_financial_response(job, GenerationCost("verified", Decimal("12")))
+        row = await self.call_row(job)
+        self.assertEqual((row["state"], row["generation_rub"]), ("overrun", "12"))
+        self.assertEqual((await self.db.daily_statistics()).used_atoms, to_atoms(12, rub=True))
+
+    async def interrupted_usage(self):
+        job, reason = await self.reserve()
+        self.assertIsNone(reason)
+        await self.db.mark_financial_sending(job, self.quote, True)
+        await self.db.record_financial_response(job, SimpleNamespace(
+            text="synthetic", cost=Decimal("0.2"), duration_seconds=2, generation_id="gen_synthetic"))
+        await self.db.interrupt_financial_call(job)
+        self.assertEqual((await self.call_row(job))["state"], "unknown")
+        return job
+
+    async def check_late_overrun(self, job):
+        row = await self.call_row(job)
+        self.assertEqual((row["state"], row["generation_rub"]), ("overrun", "11"))
+        stats = await self.db.daily_statistics()
+        self.assertEqual(stats.used_atoms, to_atoms(11, rub=True))
+        self.assertEqual(max(0, to_atoms(10, rub=True) - stats.used_atoms), 0)
+        self.assertEqual(stats.frozen, ["synthetic/asr"])
+        self.assertIn("приостановлена", (await self.reserve("next"))[1])
+        self.assertIn("общий", (await self.reserve("other", provider="other/model"))[1])
+
+    async def test_concurrent_reconciliation_shares_metadata_and_preserves_overrun(self):
+        job = await self.interrupted_usage()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            entered.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return GenerationCost("verified", Decimal("11"))
+
+        first = SimpleNamespace(generation_cost=AsyncMock(side_effect=delayed))
+        second = SimpleNamespace(generation_cost=AsyncMock(return_value=GenerationCost("unavailable")))
+        task = asyncio.create_task(self.db.reconcile_financial_call(job, first))
+        await asyncio.wait_for(entered.wait(), 5)
+        waiter = asyncio.create_task(self.db.reconcile_financial_call(job, second))
+        try:
+            await asyncio.sleep(0)  # let the second caller join while the GET is blocked
+            before = await self.db.money_balance("user", 1)
+        finally:
+            release.set()
+            results = await asyncio.gather(task, waiter)
+        await self.check_late_overrun(job)
+        self.assertEqual(results[0], results[1])
+        first.generation_cost.assert_awaited_once()
+        second.generation_cost.assert_not_awaited()
+        self.assertEqual(before["held_atoms"], to_atoms(1, rub=True))
+        after = await self.db.money_balance("user", 1)
+        self.assertEqual((after["free_atoms"], after["held_atoms"]),
+                         (before["free_atoms"], before["held_atoms"]))
+
+    async def test_already_inflight_verification_after_settlement_never_recharges(self):
+        job = await self.interrupted_usage()
+        other = Database(self.db.path, self.db.money_settings)
+        await other.open()
+        self.addAsyncCleanup(other.close)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            entered.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return GenerationCost("verified", Decimal("11"))
+
+        client = SimpleNamespace(generation_cost=AsyncMock(side_effect=delayed))
+        task = asyncio.create_task(other.reconcile_financial_call(job, client))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            missing = SimpleNamespace(generation_cost=AsyncMock(return_value=GenerationCost("unavailable")))
+            row = await self.db.reconcile_financial_call(job, missing)
+            self.assertEqual((row["state"], row["final_rub"]), ("settled", "0.2"))
+        finally:
+            release.set()
+            await task
+        await self.check_late_overrun(job)
+        balance = await self.db.money_balance("user", 1)
+        self.assertEqual(balance["held_atoms"], 0)
+        self.assertEqual(balance["free_atoms"], to_atoms(1000) - to_atoms("0.2", rub=True))
+        row = await (await self.db.db.execute(
+            "SELECT state,actual_rub FROM money_reservations WHERE reservation_id=?", (job,))).fetchone()
+        self.assertEqual(tuple(row), ("settled", "0.2"))
+
+    async def test_cancelled_reconciliation_waiter_cannot_cancel_other_callers(self):
+        job = await self.interrupted_usage()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            entered.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return GenerationCost("verified", Decimal("0.2"))
+
+        client = SimpleNamespace(generation_cost=AsyncMock(side_effect=delayed))
+        owner = asyncio.create_task(self.db.reconcile_financial_call(job, client))
+        await asyncio.wait_for(entered.wait(), 5)
+        waiter = asyncio.create_task(self.db.reconcile_financial_call(job, client))
+        try:
+            await asyncio.sleep(0)
+            owner.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await owner
+        finally:
+            release.set()
+            row = await waiter
+        self.assertEqual(row["state"], "settled")
+        client.generation_cost.assert_awaited_once()
+        self.assertEqual(self.db._reconciliations, {})
+        self.assertEqual((await self.db.money_balance("user", 1))["free_atoms"],
+                         to_atoms(1000) - to_atoms("0.2", rub=True))
+
+    async def test_late_conflicting_price_inside_bound_does_not_change_charge(self):
+        job, _ = await self.reserve()
+        await self.response(job, "0.2")
+        await self.db.finalize_financial_response(job, GenerationCost("verified", Decimal("0.3")))
+        row = await self.call_row(job)
+        self.assertEqual((row["state"], row["generation_rub"], row["final_rub"]), ("mismatch", "0.3", "0.2"))
+        self.assertEqual((await self.db.daily_statistics()).used_atoms, to_atoms(1, rub=True))
+        self.assertEqual((await self.db.money_balance("user", 1))["free_atoms"],
+                         to_atoms(1000) - to_atoms("0.2", rub=True))

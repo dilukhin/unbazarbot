@@ -158,25 +158,30 @@ class PaidStore:
                                (text,cost,duration_seconds,datetime.now(timezone.utc).isoformat(),job_id))
             await conn.execute("UPDATE paid_calls SET state='done',cost=? WHERE job_id=? AND state='running'", (cost,job_id))
 
-    async def usage_today(self, at=None):
+    async def usage_today(self, at=None, *, conn=None):
+        conn = conn if conn is not None else self.db
         stamp = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
         day = stamp.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-        rows = await (await self.db.execute('''SELECT p.chat_id,COALESCE(p.display_alias,p.model_alias) AS model_alias,COUNT(*) AS calls,
+        rows = await (await conn.execute('''SELECT p.chat_id,COALESCE(p.display_alias,p.model_alias) AS model_alias,COUNT(*) AS calls,
             SUM(p.reserved_seconds) AS seconds,
+            SUM(f.job_id IS NULL OR f.state='legacy') AS legacy_calls,
             SUM(CASE WHEN f.job_id IS NULL OR f.state='legacy' THEN COALESCE(p.cost,0)+COALESCE(p.formatter_cost,0) ELSE 0 END) AS known_cost,
             SUM(CASE WHEN f.job_id IS NULL OR f.state='legacy' THEN
                 (p.cost IS NULL OR (p.formatter_state IN ('running','interrupted','done','error') AND p.formatter_cost IS NULL))
-                ELSE f.state!='settled' END) AS unknown_cost
+                ELSE 0 END) AS legacy_unknown,
+            SUM(CASE WHEN f.state NOT IN ('legacy','settled') THEN 1 ELSE 0 END) AS unsettled
             FROM paid_calls p LEFT JOIN financial_calls f ON f.job_id=p.job_id WHERE p.started_at>=?
             GROUP BY p.chat_id,COALESCE(p.display_alias,p.model_alias) ORDER BY p.chat_id,model_alias''', (day,))).fetchall()
-        result = [dict(row,known_cost_rub=Decimal(0)) for row in rows]
-        financial=await (await self.db.execute('''SELECT p.chat_id,COALESCE(p.display_alias,p.model_alias) AS model_alias,f.final_rub
+        result = [dict(row, known_cost_rub=Decimal(0),
+                       unknown_cost=row['legacy_unknown'] + row['unsettled']) for row in rows]
+        indexed = {(row['chat_id'], row['model_alias']): row for row in result}
+        financial=await (await conn.execute('''SELECT p.chat_id,COALESCE(p.display_alias,p.model_alias) AS model_alias,f.final_rub
             FROM financial_calls f JOIN paid_calls p ON p.job_id=f.job_id
             WHERE p.started_at>=? AND f.state='settled' ''',(day,))).fetchall()
         with localcontext() as ctx:
             ctx.prec=500
             for entry in financial:
-                for row in result:
-                    if (row['chat_id'],row['model_alias'])==(entry['chat_id'],entry['model_alias']):
-                        row['known_cost_rub']+=Decimal(entry['final_rub'])
+                row = indexed.get((entry['chat_id'], entry['model_alias']))
+                if row is not None:
+                    row['known_cost_rub'] += Decimal(entry['final_rub'])
         return result

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+import asyncio
 import json
 import uuid
 
@@ -56,6 +57,7 @@ class Database(AccessStore, PaidStore, LedgerStore, FinancialStore, ExtendedStor
         self.money_settings = money_settings or MoneySettings()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn: aiosqlite.Connection | None = None
+        self._reconciliations: dict[str, asyncio.Task] = {}
 
     async def open(self) -> None:
         # Inspect before WAL, connection setup or a migration can write anything.

@@ -1,5 +1,6 @@
 """One SQLite transaction for access, duplicate, money and global cost limits."""
 from datetime import datetime, timezone
+import asyncio
 import hashlib
 
 from .money import MoneyError, to_atoms
@@ -184,11 +185,17 @@ class FinancialStore:
     async def finalize_financial_response(self, job_id, generation=GenerationCost('unavailable')):
         async with self.access_transaction() as conn:
             row = await (await conn.execute('SELECT * FROM financial_calls WHERE job_id=?', (job_id,))).fetchone()
-            if not row or row['state'] not in {'reported', 'unknown', 'mismatch', 'overrun'}:
+            if not row or row['state'] not in {'reported', 'unknown', 'mismatch', 'overrun', 'settled'}:
                 return
             usage = exact_cost(row['usage_rub'])
             saved = exact_cost(row['generation_rub'])
             incoming = exact_cost(generation.cost) if generation.status == 'verified' else None
+            settled = row['state'] == 'settled'
+            # Another connection may have completed settlement while this GET was in flight.
+            # Keep its ledger entry intact. Only new conflicting evidence needs action.
+            if settled and generation.status != 'mismatch' and (
+                    incoming is None or incoming == exact_cost(row['final_rub'])):
+                return
             # A late or incomplete metadata reply cannot retract previous evidence.
             remote = max((x for x in (saved, incoming) if x is not None), default=None)
             if row['state'] == 'mismatch' and (remote is None or remote <= exact_cost(row['bound_rub'])):
@@ -201,7 +208,7 @@ class FinancialStore:
                 return
             if row['state'] == 'overrun':
                 return
-            mismatch = (generation.status == 'mismatch'
+            mismatch = (settled or generation.status == 'mismatch'
                         or (usage is not None and remote is not None and usage != remote)
                         or (saved is not None and incoming is not None and saved != incoming))
             observed = [v for v in (usage, remote) if v is not None]
@@ -221,7 +228,21 @@ class FinancialStore:
             await conn.execute("UPDATE financial_calls SET state='unknown',generation_id=COALESCE(?,generation_id) WHERE job_id=? AND state IN ('sending','reserved','reported')",(generation_id(identity),job_id))
 
     async def reconcile_financial_call(self, job_id, transcriber):
-        """Bounded metadata-only reconciliation; never resends audio."""
+        """Join overlapping metadata reads before the first database await."""
+        task = self._reconciliations.get(job_id)
+        if task is None:
+            task = asyncio.create_task(self._reconcile_once(job_id, transcriber))
+            self._reconciliations[job_id] = task
+
+            def finished(done):
+                self._reconciliations.pop(job_id, None)
+                if not done.cancelled():
+                    done.exception()  # Observe failures even if all waiters were cancelled.
+
+            task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def _reconcile_once(self, job_id, transcriber):
         row=await self.financial_call(job_id)
         if row and row['state'] in {'unknown','mismatch','overrun'} and row['generation_id']:
             details=await transcriber.generation_cost(row['generation_id'],row['provider_model'])

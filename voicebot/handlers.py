@@ -42,6 +42,35 @@ from .money_text import amount as money_amount_text, date as money_date, tariff_
 from .audio_validation import prepare_audio, AudioError
 
 
+@dataclass(frozen=True)
+class VoiceRequest:
+    message: Message
+    media: MediaRef
+    model: ModelConfig
+    auto: bool
+    extended: bool
+    cache_only: bool
+
+
+@dataclass
+class VoiceReply:
+    """One owner in the polling loop, with at most one candidate per funding mode."""
+    manual: VoiceRequest | None = None
+    auto: VoiceRequest | None = None
+    variants: set[bool] = field(default_factory=set)
+    reserved: bool = False
+    report_error: bool = False
+    transcript: str | None = None
+    formatted: str | None = None
+
+    def join(self, request: VoiceRequest, raw: bool) -> None:
+        self.variants.add(raw)
+        if request.auto:
+            self.auto = self.auto or request
+        else:
+            self.manual = self.manual or request
+
+
 @dataclass
 class AppContext:
     config: AppConfig
@@ -51,7 +80,7 @@ class AppContext:
     prices: PriceCatalog | None = None
     audio_preparer: Any = prepare_audio
     audio_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
-    voice_replies: dict[tuple[int, int, str, bool], asyncio.Future[bool]] = field(default_factory=dict)
+    voice_replies: dict[tuple[int, int, str], VoiceReply] = field(default_factory=dict)
 
 
 router = Router()
@@ -223,41 +252,62 @@ async def transcribe_message_media(
         return
 
     model_cfg = ctx.config.model(model_alias)
-    key = (message.chat.id, target_message.message_id, model_cfg.provider_model, raw)
-    claim = None
-    if media.kind == "voice":
-        # Single polling loop. A concurrent manual request can still proceed
-        # if auto silently declines before taking the reservation.
-        while key in ctx.voice_replies:
-            if await asyncio.shield(ctx.voice_replies[key]):
-                return
-        claim = asyncio.get_running_loop().create_future()
-        ctx.voice_replies[key] = claim
-        if not require_auto:
-            claim.set_result(True)
-    try:
+    if media.kind != "voice":
         await _process_media(message, target_message, ctx, bot, media, model_alias, model_cfg,
                              require_auto=require_auto, raw=raw, extended=extended,
-                             cache_only=cache_only, claim=claim)
+                             cache_only=cache_only, claim=None)
+        return
+
+    key = (message.chat.id, target_message.message_id, model_cfg.provider_model)
+    request = VoiceRequest(message, media, model_cfg, require_auto, extended, cache_only)
+    active = ctx.voice_replies.get(key)
+    if active is not None:
+        active.join(request, raw)
+        return
+
+    claim = ctx.voice_replies[key] = VoiceReply()
+    claim.join(request, raw)
+    try:
+        # Only an independently received request can supply the other payer.
+        # Once reserved, even a proven pre-send failure must not start another job.
+        for auto in (require_auto, not require_auto):
+            candidate = claim.auto if auto else claim.manual
+            if candidate is None:
+                break
+            await _process_media(candidate.message, target_message, ctx, bot, candidate.media,
+                                 candidate.model.alias, candidate.model,
+                                 require_auto=auto, raw=raw, extended=candidate.extended,
+                                 cache_only=candidate.cache_only, claim=claim)
+            if claim.transcript is not None or claim.reserved:
+                break
+
+        if claim.transcript is None:
+            if claim.manual or claim.report_error:
+                await send_voice_reply(message, target_message.message_id,
+                                       "Не удалось распознать голосовое сообщение.")
+            return
+
+        # A second variant can be requested while the first send is in flight.
+        plain = claim.transcript
+        formatted = claim.formatted or plain
+        await send_voice_reply(message, target_message.message_id, plain if raw else formatted)
+        if len(claim.variants) == 2 and formatted != plain:
+            await send_voice_reply(message, target_message.message_id, formatted if raw else plain)
     finally:
-        if claim is not None:
-            del ctx.voice_replies[key]
-            if not claim.done():
-                claim.set_result(False)
+        del ctx.voice_replies[key]
 
 
 async def _process_media(
     message: Message, target_message: Message, ctx: AppContext, bot: Bot,
     media: MediaRef, model_alias: str, model_cfg: ModelConfig, *,
     require_auto: bool, raw: bool, extended: bool, cache_only: bool,
-    claim: asyncio.Future[bool] | None,
+    claim: VoiceReply | None,
 ) -> None:
     voice = media.kind == "voice"
 
     async def report_failure(other_message: str) -> None:
-        if voice:
-            await send_voice_reply(message, target_message.message_id,
-                                   "Не удалось распознать голосовое сообщение.")
+        if claim is not None:
+            claim.report_error = True
         else:
             await message.answer(other_message)
 
@@ -273,13 +323,15 @@ async def _process_media(
     cached = await ctx.db.cached_transcript(media.file_unique_id, model_alias, model_cfg.provider_model)
     if cached:
         text = str(cached["transcript"])
-        if not raw and ctx.config.formatter.enabled and cached.get('formatter_signature') == ctx.config.formatter.signature:
-            text = cached.get('formatted_transcript') or text
-        if voice:
-            if claim is not None and not claim.done():
-                claim.set_result(True)
-            await send_voice_reply(message, target_message.message_id, text)
+        formatted = None
+        if ctx.config.formatter.enabled and cached.get('formatter_signature') == ctx.config.formatter.signature:
+            formatted = cached.get('formatted_transcript')
+        if claim is not None:
+            claim.transcript = text
+            claim.formatted = formatted
             return
+        if not raw and formatted:
+            text = formatted
         prefix = f"Расшифровка из кеша · модель: {model_alias}\n\n"
         first = True
         for part in chunks(text):
@@ -357,8 +409,8 @@ async def _process_media(
             if not require_auto:
                 await report_failure(reason)
             return
-        if claim is not None and not claim.done():
-            claim.set_result(True)
+        if claim is not None:
+            claim.reserved = True
         if ctx.audio_slots.locked():
             raise MoneyError('Бот занят подготовкой аудио. Повторите позже.')
         await ctx.audio_slots.acquire()
@@ -424,8 +476,8 @@ async def _process_media(
         if not early_overrun and financial and financial['state'] == 'overrun':
             await notify_overrun()
 
-        if voice:
-            await send_voice_reply(message, target_message.message_id, output_text)
+        if claim is not None:
+            claim.transcript = output_text
             return
         meta = f"Расшифровка · модель: {model_alias}"
         if result.duration_seconds is not None:
@@ -460,9 +512,9 @@ async def _process_media(
         if not released:
             await ctx.db.interrupt_financial_call(job_id,getattr(exc,'generation_id',None))
         logging.error('Ошибка задания распознавания: %s', type(exc).__name__)
-        if voice and completed:
+        if claim is not None and completed:
             # The transcript was saved before the separate cost reconciliation.
-            await send_voice_reply(message, target_message.message_id, output_text)
+            claim.transcript = output_text
         elif not require_auto or (not released and not isinstance(exc,(MoneyError,AudioError))):
             await report_failure(str(exc) if isinstance(exc,(MoneyError,AudioError)) else 'Не удалось завершить распознавание. Администратор может проверить состояние задания; платный вызов автоматически не повторяется.')
     finally:

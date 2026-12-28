@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandObject
+from aiogram.filters import Command, CommandObject
 from aiogram.methods import SendDocument, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User, Voice
 
@@ -20,7 +20,7 @@ from voicebot.config import load_config
 from voicebot.formatter import FormatterConfig
 from voicebot.handlers import (AppContext, cmd_stats, cmd_transcribe, cmd_trf,
                                media_auto_or_private, trf_model_choice)
-from voicebot.money import MoneySettings
+from voicebot.money import MoneySettings, to_atoms
 from voicebot.provider_costs import GenerationCost
 from voicebot.stt_routerai import ProviderCallError
 
@@ -390,7 +390,7 @@ class VoiceReplies(DatabaseCase):
                 await self.request(other, "tr")
                 self.check_one(other)
                 await self.request(target, "tr_raw")
-                self.check_one(target)
+                self.assertEqual(self.session.calls, [])
                 private = self.message()
                 await self.request(private, "tr")
                 self.check_one(private)
@@ -518,3 +518,176 @@ class VoiceReplies(DatabaseCase):
         await trf_model_choice(callback, self.ctx, self.bot)
         self.assertFalse(any(isinstance(m, (SendMessage, SendDocument)) for m in self.session.calls))
         self.ctx.transcriber.transcribe.assert_awaited_once()
+
+    def dispatcher(self):
+        dp = Dispatcher()
+        self.addAsyncCleanup(dp.storage.close)
+        dp.message.register(cmd_transcribe, Command("tr", "tr_raw"))
+        dp.message.register(media_auto_or_private, F.voice)
+        return dp
+
+    async def overlap(self, target, entered, release, first="voice", second="tr"):
+        dp = self.dispatcher()
+
+        async def send(index, name):
+            msg = target if name == "voice" else self.message(-10, reply=target, text="/" + name)
+            await dp.feed_update(self.bot, Update(update_id=index, message=msg), ctx=self.ctx)
+
+        owner = asyncio.create_task(send(1, first))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(send(2, second), 3)
+        finally:
+            release.set()
+            await owner
+        self.assertEqual(self.ctx.voice_replies, {})
+
+    async def test_raw_joins_fresh_auto_during_recognition_and_metadata(self):
+        self.result.generation_id = "gen_synthetic"
+        for stage in ("transcribe", "generation_cost"):
+            with self.subTest(stage=stage):
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def blocked(*args, **kwargs):
+                    entered.set()
+                    await asyncio.wait_for(release.wait(), 5)
+                    return self.result if stage == "transcribe" else GenerationCost("verified", self.result.cost)
+
+                target = self.message(-10, stage)
+                with patch.object(self.ctx.transcriber, stage, side_effect=blocked,
+                                  new_callable=AsyncMock) as call:
+                    await self.overlap(target, entered, release, second="tr_raw")
+                    call.assert_awaited_once()
+                self.check_one(target)
+        self.assertEqual(self.download_mock.await_count, 2)
+
+    async def test_only_distinct_compatible_cached_text_gets_a_second_reply(self):
+        target = self.message(-10)
+        await self.request(target, "tr")
+        self.check_one(target)
+        cfg = FormatterConfig(True, "p", {"p": "test/model"})
+        self.ctx.config = replace(self.ctx.config, formatter=cfg)
+        original = self.session.make_request
+        for signature, text, expected in (("old", "Old", [TEXT]), (cfg.signature, TEXT, [TEXT]),
+                                           (cfg.signature, "Formatted", ["Formatted", TEXT])):
+            for raw_first in (True, False):
+                with self.subTest(text=text, raw_first=raw_first):
+                    await self.db.db.execute("UPDATE transcription_jobs SET formatted_transcript=?, formatter_signature=?",
+                                             (text, signature))
+                    await self.db.db.commit()
+                    entered, release = asyncio.Event(), asyncio.Event()
+
+                    async def blocked(*args, **kwargs):
+                        if not entered.is_set():
+                            entered.set()
+                            await asyncio.wait_for(release.wait(), 5)
+                        return await original(*args, **kwargs)
+
+                    commands = ("tr_raw", "voice") if raw_first else ("voice", "tr_raw")
+                    with patch.object(self.session, "make_request", side_effect=blocked):
+                        await self.overlap(target, entered, release, *commands)
+                    self.assertCountEqual([c.text for c in self.session.calls], expected)
+                    self.assertTrue(all(c.reply_parameters.message_id == target.message_id for c in self.session.calls))
+                    self.session.calls.clear()
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+
+    async def test_manual_join_after_auto_reservation_gets_one_neutral_failure(self):
+        original = self.db.reserve_financial_call
+        before = await self.db.money_balance("group", -10)
+        for stage in ("preparation", "busy", "tariff"):
+            with self.subTest(stage=stage):
+                entered, release = asyncio.Event(), asyncio.Event()
+                target = self.message(-10, stage)
+
+                async def pause():
+                    entered.set()
+                    await asyncio.wait_for(release.wait(), 5)
+
+                async def reserve(**kwargs):
+                    reason = await original(**kwargs)
+                    if stage == "busy" and not reason:
+                        await pause()
+                    return reason
+
+                async def prepare(*args, **kwargs):
+                    await pause()
+                    if stage == "preparation":
+                        raise AudioError("PRIVATE")
+                    self.ctx.prices.pause_path.touch()
+                    return await prepare_synthetic_audio(*args, **kwargs)
+
+                if stage == "busy":
+                    await self.ctx.audio_slots.acquire()
+                try:
+                    with patch.object(self.db, "reserve_financial_call", side_effect=reserve), \
+                         patch.object(self.ctx, "audio_preparer", side_effect=prepare):
+                        await self.overlap(target, entered, release)
+                        self.check_one(target, "Не удалось распознать голосовое сообщение.")
+                        self.ctx.prices.pause_path.unlink(missing_ok=True)
+                        await self.request(self.message(-10, "alone-" + stage), "voice")
+                        self.assertEqual(self.session.calls, [])
+                finally:
+                    self.ctx.prices.pause_path.unlink(missing_ok=True)
+                    if stage == "busy":
+                        self.ctx.audio_slots.release()
+        self.ctx.transcriber.transcribe.assert_not_awaited()
+        rows = await (await self.db.db.execute("SELECT kind, state FROM financial_calls")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("group", "not-sent")] * 6)
+        after = await self.db.money_balance("group", -10)
+        self.assertEqual((after["free_atoms"], after["held_atoms"]), (before["free_atoms"], 0))
+
+    async def test_personal_refusal_never_suppresses_independent_funded_auto(self):
+        await self.db.touch_money_user(1)
+        await self.db.adjust_money("empty", "user", 1, "1000", admin_id=1, period_only=True, debit=True)
+        before = await self.db.money_balance("group", -10)
+        original = self.db.cached_transcript
+        for i, commands in enumerate((("tr", "voice"), ("voice", "tr")), 1):
+            with self.subTest(commands=commands):
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def blocked(*args):
+                    if not entered.is_set():
+                        entered.set()
+                        await asyncio.wait_for(release.wait(), 5)
+                    return await original(*args)
+
+                target = self.message(-10, "both-" + str(i))
+                with patch.object(self.db, "cached_transcript", side_effect=blocked):
+                    await self.overlap(target, entered, release, *commands)
+                self.check_one(target)
+                self.assertEqual(self.ctx.transcriber.transcribe.await_count, i)
+                group = await self.db.money_balance("group", -10)
+                user = await self.db.money_balance("user", 1)
+                self.assertEqual((user["free_atoms"], user["held_atoms"], group["held_atoms"]), (0, 0, 0))
+                self.assertEqual(before["free_atoms"] - group["free_atoms"], i * to_atoms(self.result.cost, rub=True))
+        target = self.message(-10, "manual-only")
+        await self.request(target, "tr")
+        self.check_one(target, "Не удалось распознать голосовое сообщение.")
+        rows = await (await self.db.db.execute("SELECT kind, state FROM financial_calls")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("group", "settled")] * 2)
+        self.assertEqual(self.ctx.transcriber.transcribe.await_count, 2)
+
+    async def test_join_never_retries_uncertain_payment_or_delivery(self):
+        for stage in ("payment", "delivery"):
+            with self.subTest(stage=stage):
+                entered, release = asyncio.Event(), asyncio.Event()
+                target = self.message(-10, stage)
+                original = self.session.make_request
+
+                async def uncertain(*args, **kwargs):
+                    entered.set()
+                    await asyncio.wait_for(release.wait(), 5)
+                    if stage == "payment":
+                        raise ProviderCallError("PRIVATE", sent=True)
+                    await original(*args, **kwargs)
+                    raise TimeoutError("PRIVATE")
+
+                obj, method = ((self.ctx.transcriber, "transcribe") if stage == "payment"
+                               else (self.session, "make_request"))
+                with patch.object(obj, method, side_effect=uncertain, new_callable=AsyncMock) as call:
+                    await self.overlap(target, entered, release, second="tr_raw")
+                    call.assert_awaited_once()
+                self.check_one(target, TEXT if stage == "delivery" else "Не удалось распознать голосовое сообщение.")
+        rows = await (await self.db.db.execute("SELECT kind, state FROM financial_calls ORDER BY state")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("group", "settled"), ("group", "unknown")])
+        self.assertEqual(self.download_mock.await_count, 2)

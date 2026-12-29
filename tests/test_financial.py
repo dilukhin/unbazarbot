@@ -84,7 +84,7 @@ class FinancialTests(unittest.IsolatedAsyncioTestCase):
         job=await self.db.create_job(chat,user,1,key,key,alias,provider)
         reason=await self.db.reserve_financial_call(quote=self.quote,provider_model=provider,job_id=job,
                     chat_id=chat,user_id=user,private=chat>0,file_unique_id=key,model_alias=alias,seconds=2,
-                    limits=self.limits,require_auto=auto)
+                    limits=self.limits,require_auto=auto,auto_default_model='asr')
         return job,reason
 
     async def response(self, job, cost='0.1', generation=GenerationCost('unavailable')):
@@ -180,6 +180,25 @@ class FinancialTests(unittest.IsolatedAsyncioTestCase):
         auto,reason=await self.reserve('auto',chat=-10,auto=True,user=None);self.assertIsNone(reason)
         self.assertEqual((await self.call_row(auto))['kind'],'group')
         self.assertIsNotNone((await self.reserve('anonymous',chat=-10,user=None))[1])
+
+    async def test_auto_reservation_uses_config_default_only_without_group_model(self):
+        await self.db.ensure_group(-10, 'Synthetic')
+        req = await self.db.create_access_request('group', -10, 'Synthetic', 1, None, 'synthetic', 0)
+        await self.db.decide_access_request(req.id, 'approve_forever', 1)
+        await self.db.set_group_auto(-10, True)
+        for group_model, stale_alias in ((None, 'other'), ('other', 'asr')):
+            if group_model:
+                await self.db.set_group_model(-10, group_model)
+            job, reason = await self.reserve('same', chat=-10, auto=True, alias=stale_alias)
+            self.assertIn('Модель группы', reason)
+            self.assertIsNone(await self.db.financial_call(job))
+        # A manual request keeps its chosen alias and only uses the personal account.
+        job, reason = await self.reserve('same', chat=-10, alias='asr')
+        self.assertIsNone(reason)
+        self.assertEqual((await self.db.financial_call(job))['kind'], 'user')
+        job, reason = await self.reserve('fresh', chat=-10, auto=True, alias='other')
+        self.assertIsNone(reason)
+        self.assertEqual((await self.db.financial_call(job))['kind'], 'group')
 
     async def test_revoke_or_price_growth_after_reserve_refuses_sending(self):
         job,_=await self.reserve()

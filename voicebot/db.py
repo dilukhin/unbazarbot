@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,11 +80,17 @@ class Database(AccessStore, PaidStore, LedgerStore, FinancialStore, ExtendedStor
             raise RuntimeError("Database is not open")
         return self.conn
 
-    async def daily_statistics(self) -> DailyStatistics:
-        # Keep all counters on one UTC boundary and one WAL read snapshot.
+    @asynccontextmanager
+    async def read_snapshot(self):
+        """Keep related reads on one WAL snapshot without sharing the writer connection."""
         async with aiosqlite.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True) as conn:
             conn.row_factory = aiosqlite.Row
             await conn.execute("BEGIN")
+            yield conn
+
+    async def daily_statistics(self) -> DailyStatistics:
+        # Keep all counters on one UTC boundary and one WAL read snapshot.
+        async with self.read_snapshot() as conn:
             at = datetime.now(timezone.utc)
             day = at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
             rows = await self.usage_today(at, conn=conn)
@@ -191,13 +198,10 @@ class Database(AccessStore, PaidStore, LedgerStore, FinancialStore, ExtendedStor
                     VALUES(?,1,?,?) ON CONFLICT(user_id) DO UPDATE SET is_active=1,updated_at=excluded.updated_at''',
                     (user_id,now,now))
 
-    async def is_admin(self, user_id: int | None) -> bool:
+    async def is_admin(self, user_id: int | None, *, conn=None) -> bool:
         if not user_id:
             return False
-        row = await (await self.db.execute(
-            "SELECT is_active FROM admins WHERE user_id=?", (user_id,)
-        )).fetchone()
-        return bool(row and row["is_active"])
+        return await self._admin_in_transaction(conn or self.db, user_id)
 
     async def register_admin_private_chat(
         self, user_id: int, private_chat_id: int, username: str | None, first_name: str | None
@@ -247,8 +251,8 @@ class Database(AccessStore, PaidStore, LedgerStore, FinancialStore, ExtendedStor
         await self.db.commit()
         return await self.get_group(chat_id)  # type: ignore[return-value]
 
-    async def get_group(self, chat_id: int) -> GroupAccess | None:
-        row = await (await self.db.execute(
+    async def get_group(self, chat_id: int, *, conn=None) -> GroupAccess | None:
+        row = await (await (conn or self.db).execute(
             "SELECT * FROM groups WHERE chat_id=?", (chat_id,)
         )).fetchone()
         if not row:
@@ -343,8 +347,9 @@ class Database(AccessStore, PaidStore, LedgerStore, FinancialStore, ExtendedStor
         row = await self.access_subject("group", chat_id)
         return bool(row and await self.change_access("group", chat_id, "revoke", admin_user_id, row["revision"]))
 
-    async def cached_transcript(self, file_unique_id: str, model_alias: str, provider_model: str | None = None) -> dict[str, Any] | None:
-        row = await (await self.db.execute(
+    async def cached_transcript(self, file_unique_id: str, model_alias: str,
+                                provider_model: str | None = None, *, conn=None) -> dict[str, Any] | None:
+        row = await (await (conn or self.db).execute(
             """
             SELECT * FROM transcription_jobs
             WHERE file_unique_id=? AND ((? IS NULL AND model_alias=?) OR (? IS NOT NULL AND provider_model=?))

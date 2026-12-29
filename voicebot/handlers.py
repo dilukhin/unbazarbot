@@ -67,8 +67,8 @@ class VoiceRequest:
 class VoiceReply:
     """One delivery owner. Each independently requested payer gets a turn in arrival order."""
     pending: deque[VoiceRequest] = field(default_factory=deque)
-    seen: set[PayerKey] = field(default_factory=set)
-    variants: set[bool] = field(default_factory=set)
+    seen: set[tuple[PayerKey, bool]] = field(default_factory=set)
+    variants: list[VoiceRequest] = field(default_factory=list)
     reserved: bool = False
     deferred: dict[tuple[PayerKey, bool], VoiceRequest] | None = None
     report_error: bool = False
@@ -76,21 +76,24 @@ class VoiceReply:
     formatted: str | None = None
 
     def join(self, request: VoiceRequest) -> None:
+        key = request.payer_key
+        variant = (key, request.raw)
         if self.deferred is not None:
             # Keep raw and formatted requests separate until access is rechecked.
-            self.deferred.setdefault((request.payer_key, request.raw), request)
+            self.deferred.setdefault(variant, request)
             return
-        self.variants.add(request.raw)
+        if variant in self.seen:
+            return
+        self.seen.add(variant)
+        self.variants.append(request)
         if not request.auto:
             # Even a late manual join needs an answer if preparation fails.
             self.report_error = True
         if self.reserved or self.transcript is not None:
             return
 
-        # A cache-only choice or an extended command cannot stand in for a normal /tr.
-        key = request.payer_key
-        if key not in self.seen:
-            self.seen.add(key)
+        # A second text variant never creates another payment attempt for this payer.
+        if (key, not request.raw) not in self.seen:
             self.pending.append(request)
 
 
@@ -162,13 +165,13 @@ def is_private_chat(message: Message) -> bool:
 
 
 async def check_access_for_transcription(
-    message: Message, ctx: AppContext, bot: Bot, *, request_access: bool = True,
+    message: Message, ctx: AppContext, bot: Bot, *, request_access: bool = True, conn=None,
 ) -> bool:
     user_id = message.from_user.id if message.from_user else None
     if is_private_chat(message):
-        if await ctx.db.is_admin(user_id):
+        if await ctx.db.is_admin(user_id, conn=conn):
             return ctx.config.allow_private_transcription_for_admins
-        if user_id and await ctx.db.private_user_allowed(user_id):
+        if user_id and await ctx.db.private_user_allowed(user_id, conn=conn):
             return True
         if request_access:
             await message.answer("Для личного распознавания нужно разрешение администратора.",
@@ -185,7 +188,7 @@ async def check_access_for_transcription(
             username=message.chat.username,
             default_model=ctx.config.default_model,
         )
-    group = await ctx.db.get_group(message.chat.id)
+    group = await ctx.db.get_group(message.chat.id, conn=conn)
     if group and group.status == "approved":
         return True
     if group and group.status == "approved_once" and group.remaining_jobs > 0:
@@ -280,14 +283,12 @@ async def transcribe_message_media(
         return
 
     model_cfg = ctx.config.model(model_alias)
+    request = VoiceRequest(message, media, model_cfg, require_auto, extended, cache_only, raw)
     if media.kind != "voice":
-        await _process_media(message, target_message, ctx, bot, media, model_alias, model_cfg,
-                             require_auto=require_auto, raw=raw, extended=extended,
-                             cache_only=cache_only, claim=None)
+        await _process_media(request, target_message, ctx, bot, claim=None)
         return
 
     key = (message.chat.id, target_message.message_id, model_cfg.provider_model)
-    request = VoiceRequest(message, media, model_cfg, require_auto, extended, cache_only, raw)
     active = ctx.voice_replies.get(key)
     if active is not None:
         active.join(request)
@@ -297,14 +298,13 @@ async def transcribe_message_media(
     claim.join(request)
     try:
         while True:
-            first = claim.pending[0] if claim.pending else request
-            await _process_voice_queue(claim, target_message, ctx, bot)
-            if claim.transcript is not None:
+            first = await _process_voice_queue(claim, target_message, ctx, bot)
+            if first is not None and claim.transcript is not None:
                 # A second variant can be requested while the first send is in flight.
                 plain = claim.transcript
                 formatted = claim.formatted or plain
                 await send_voice_reply(first.message, target_message.message_id, plain if first.raw else formatted)
-                if len(claim.variants) == 2 and formatted != plain:
+                if formatted != plain and await _variant_allowed(claim, not first.raw, ctx, bot):
                     await send_voice_reply(first.message, target_message.message_id, formatted if first.raw else plain)
                 return
             if not claim.report_error:
@@ -314,7 +314,7 @@ async def transcribe_message_media(
             # a reservation can be followed by a new, independently funded request.
             if not claim.reserved:
                 claim.deferred = {}
-            await send_voice_reply(first.message, target_message.message_id,
+            await send_voice_reply(message, target_message.message_id,
                                    "Не удалось распознать голосовое сообщение.")
             if not claim.deferred:
                 return
@@ -324,25 +324,40 @@ async def transcribe_message_media(
         del ctx.voice_replies[key]
 
 
-async def _still_allowed(request: VoiceRequest, ctx: AppContext, bot: Bot) -> bool:
+async def _still_allowed(request: VoiceRequest, ctx: AppContext, bot: Bot, *, conn=None) -> bool:
     """Revalidate delayed requests without creating access requests or changing models."""
     message = request.message
     if ctx.config.models.get(request.model.alias) != request.model:
         return False
     if request.auto:
-        group = await ctx.db.get_group(message.chat.id)
+        group = await ctx.db.get_group(message.chat.id, conn=conn)
         return bool(group and group.status == "approved" and group.auto_enabled
                     and (group.default_model or ctx.config.default_model) == request.model.alias)
-    if request.extended and not await ctx.db.extended_audio_allowed(message.from_user.id):
+    if request.extended and not await ctx.db.extended_audio_allowed(message.from_user.id, conn=conn):
         return False
-    return await check_access_for_transcription(message, ctx, bot, request_access=False)
+    return await check_access_for_transcription(message, ctx, bot, request_access=False, conn=conn)
+
+
+async def _variant_allowed(claim: VoiceReply, raw: bool, ctx: AppContext, bot: Bot) -> bool:
+    # Recheck the other variant after the first send, including requests that joined during delivery.
+    while claim.variants:
+        candidates = [r for r in claim.variants if r.raw == raw]
+        claim.variants.clear()
+        if not candidates:
+            return False
+        # A join during these reads needs a fresh snapshot if nobody in this batch qualifies.
+        async with ctx.db.read_snapshot() as conn:
+            for candidate in candidates:
+                if await _still_allowed(candidate, ctx, bot, conn=conn):
+                    return True
+    return False
 
 
 async def _next_voice_reply(previous: VoiceReply, ctx: AppContext, bot: Bot) -> VoiceReply:
     """Only independent requests received during a pre-reservation refusal can start over."""
     current = VoiceReply()
-    # Snapshot the refusal window. New arrivals already passed their own checks
-    # after the refusal and must neither jump the queue nor prolong revalidation.
+    # New arrivals must neither jump the queue nor prolong this preliminary pass.
+    # All candidates, including those arrivals, are checked again at cache lookup.
     waiting, previous.deferred = previous.deferred, {}
     if waiting:
         for candidate in waiting.values():
@@ -357,23 +372,23 @@ async def _next_voice_reply(previous: VoiceReply, ctx: AppContext, bot: Bot) -> 
     return current
 
 
-async def _process_voice_queue(claim: VoiceReply, target_message: Message, ctx: AppContext, bot: Bot) -> None:
+async def _process_voice_queue(
+    claim: VoiceReply, target_message: Message, ctx: AppContext, bot: Bot,
+) -> VoiceRequest | None:
     while claim.pending:
         candidate = claim.pending.popleft()
-        await _process_media(candidate.message, target_message, ctx, bot, candidate.media,
-                             candidate.model.alias, candidate.model,
-                             require_auto=candidate.auto, raw=candidate.raw, extended=candidate.extended,
-                             cache_only=candidate.cache_only, claim=claim)
+        await _process_media(candidate, target_message, ctx, bot, claim=claim)
         if claim.transcript is not None or claim.reserved:
-            return
+            return candidate
+    return None
 
 
 async def _process_media(
-    message: Message, target_message: Message, ctx: AppContext, bot: Bot,
-    media: MediaRef, model_alias: str, model_cfg: ModelConfig, *,
-    require_auto: bool, raw: bool, extended: bool, cache_only: bool,
-    claim: VoiceReply | None,
+    request: VoiceRequest, target_message: Message, ctx: AppContext, bot: Bot, *, claim: VoiceReply | None,
 ) -> None:
+    message, media, model_cfg = request.message, request.media, request.model
+    model_alias = model_cfg.alias
+    require_auto, extended = request.auto, request.extended
     voice = media.kind == "voice"
 
     async def report_failure(other_message: str) -> None:
@@ -391,7 +406,15 @@ async def _process_media(
             await report_failure(explanation)
         return
 
-    cached = await ctx.db.cached_transcript(media.file_unique_id, model_alias, model_cfg.provider_model)
+    if voice:
+        async with ctx.db.read_snapshot() as conn:
+            if not await _still_allowed(request, ctx, bot, conn=conn):
+                voice_rejection("access", "request_changed")
+                return
+            cached = await ctx.db.cached_transcript(media.file_unique_id, model_alias, model_cfg.provider_model,
+                                                    conn=conn)
+    else:
+        cached = await ctx.db.cached_transcript(media.file_unique_id, model_alias, model_cfg.provider_model)
     if cached:
         text = str(cached["transcript"])
         formatted = None
@@ -401,7 +424,7 @@ async def _process_media(
             claim.transcript = text
             claim.formatted = formatted
             return
-        if not raw and formatted:
+        if not request.raw and formatted:
             text = formatted
         prefix = f"Расшифровка из кеша · модель: {model_alias}\n\n"
         first = True
@@ -410,7 +433,7 @@ async def _process_media(
             first = False
         return
 
-    if cache_only:
+    if request.cache_only:
         if voice:
             voice_rejection("selection", "saved_result_missing")
         await report_failure("Результат недоступен. Откройте меню заново.")
@@ -471,6 +494,7 @@ async def _process_media(
             limits=ctx.config.budget,
             allow_private_admins=ctx.config.allow_private_transcription_for_admins,
             require_auto=require_auto,
+            auto_default_model=ctx.config.default_model,
             require_extended=extended,
         )
         if reason:

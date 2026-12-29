@@ -41,7 +41,8 @@ class FinancialStore:
             await conn.execute('INSERT OR IGNORE INTO money_meta VALUES(?)',
                                (f'financial-schema:{SUPPORTED_FINANCIAL_SCHEMA}',))
 
-    async def reserve_financial_call(self, *, quote, provider_model, require_extended=False, **kwargs):
+    async def reserve_financial_call(self, *, quote, provider_model, require_extended=False,
+                                     auto_default_model=None, **kwargs):
         now=kwargs.get('at') or datetime.now(timezone.utc)
         if now.tzinfo is None:
             raise MoneyError('Timezone required')
@@ -67,8 +68,13 @@ class FinancialStore:
                     raise MoneyError('Предыдущая попытка этого файла уже учтена; повторная оплата запрещена.')
                 once=False
                 if not kwargs['private']:
-                    row=await (await conn.execute('SELECT status FROM groups WHERE chat_id=?',(chat_id,))).fetchone()
+                    row=await (await conn.execute('SELECT status,default_model FROM groups WHERE chat_id=?',(chat_id,))).fetchone()
                     once=bool(row and row['status']=='approved_once')
+                    if kind=='group' and row:
+                        # Compare the event alias before replacing it with the provider storage key.
+                        active_model=row['default_model'] or auto_default_model
+                        if not active_model or active_model!=kwargs['model_alias']:
+                            raise MoneyError('Модель группы изменилась до резерва.')
                 storage_key='routerai:'+hashlib.sha256(provider_model.encode('utf-8')).hexdigest()
                 legacy_kwargs={**kwargs,'model_alias':storage_key}
                 reason=await self.reserve_paid_call(**legacy_kwargs,conn=conn)

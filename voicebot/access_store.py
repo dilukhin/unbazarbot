@@ -79,13 +79,13 @@ class AccessStore:
                 (user_id, title[:200], username, stamp, stamp))
             await self._money_account(conn, 'user', user_id, datetime.fromisoformat(stamp), 'private-interaction')
 
-    async def private_user_allowed(self, user_id):
-        subject = await self.access_subject("user", user_id)
+    async def private_user_allowed(self, user_id, *, conn=None):
+        subject = await self.access_subject("user", user_id, conn=conn)
         return bool(subject and subject["status"] == "approved")
 
-    async def access_subject(self, kind, target_id):
+    async def access_subject(self, kind, target_id, *, conn=None):
         table, key = self.subject_table(kind)
-        row = await (await self.db.execute(f"SELECT * FROM {table} WHERE {key}=?", (target_id,))).fetchone()
+        row = await (await (conn or self.db).execute(f"SELECT * FROM {table} WHERE {key}=?", (target_id,))).fetchone()
         return dict(row) if row else None
 
     async def access_page(self, kind, page=0, search="", size=8):

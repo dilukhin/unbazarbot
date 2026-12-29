@@ -1,5 +1,6 @@
 """Synthetic Telegram delivery with a real temporary financial journal."""
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -646,11 +647,11 @@ class VoiceReplies(DatabaseCase):
             with self.subTest(commands=commands):
                 entered, release = asyncio.Event(), asyncio.Event()
 
-                async def blocked(*args):
+                async def blocked(*args, **kwargs):
                     if not entered.is_set():
                         entered.set()
                         await asyncio.wait_for(release.wait(), 5)
-                    return await original(*args)
+                    return await original(*args, **kwargs)
 
                 target = self.message(-10, "both-" + str(i))
                 with patch.object(self.db, "cached_transcript", side_effect=blocked):
@@ -805,3 +806,311 @@ class VoiceReplies(DatabaseCase):
         self.check_one(denied, "Не удалось распознать голосовое сообщение.")
         self.assertEqual(self.ctx.transcriber.transcribe.await_count, 2)
         self.assertEqual(self.download_mock.await_count, 2)
+
+    @asynccontextmanager
+    async def delayed_refusal(self, *, empty=True, timeout=False):
+        """Hold only the outbound refusal, after the payer loop has finished."""
+        if empty:
+            await self.db.touch_money_user(1)
+            await self.db.adjust_money("empty", "user", 1, "1000", admin_id=1, period_only=True, debit=True)
+        dp = self.dispatcher()
+        dp.message.outer_middleware(ExplicitMoneyInteraction())
+        dp.message.register(cmd_trf, Command("trf"))
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.session.make_request
+        target = self.message(-10)
+        error = "Не удалось распознать голосовое сообщение."
+        index = 0
+
+        async def send(user, name="tr"):
+            nonlocal index
+            index += 1
+            if name == "voice":
+                msg = target
+            else:
+                msg = self.message(-10, text="/" + name, reply=target).model_copy(update={
+                    "from_user": User(id=user, is_bot=False, first_name="Synthetic"), "message_id": 40 + index})
+            await dp.feed_update(self.bot, Update(update_id=index, message=msg), ctx=self.ctx)
+
+        async def delay(bot, method, **kwargs):
+            if isinstance(method, SendMessage) and method.text == error and not entered.is_set():
+                entered.set()
+                await asyncio.wait_for(release.wait(), 5)
+                result = await original(bot, method, **kwargs)
+                if timeout:
+                    raise TimeoutError("synthetic delivery timeout")
+                return result
+            return await original(bot, method, **kwargs)
+
+        with patch.object(self.session, "make_request", side_effect=delay):
+            first = asyncio.create_task(send(1))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                yield send
+                self.assertEqual(self.session.calls, [])
+            finally:
+                release.set()
+                await asyncio.wait_for(first, 5)
+        self.assertEqual(self.ctx.voice_replies, {})
+        refusal = self.session.calls.pop(0)
+        self.assertEqual((refusal.text, refusal.reply_parameters.message_id), (error, target.message_id))
+
+    async def test_late_command_during_refusal_charges_only_the_new_payer(self):
+        group = await self.db.money_balance("group", -10)
+        async with self.delayed_refusal() as send:
+            await send(2)
+            self.download_mock.assert_not_called()
+            self.assertEqual((await self.db.daily_statistics()).states, {})
+        self.check_one(self.message(-10))
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+        self.download_mock.assert_awaited_once()
+        rows = await (await self.db.db.execute(
+            "SELECT kind,subject_id,state,charged_atoms FROM money_reservations")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("user", 2, "settled", to_atoms(self.result.cost, rub=True))])
+        self.assertEqual((await self.db.money_balance("user", 1))["free_atoms"], 0)
+        after = await self.db.money_balance("group", -10)
+        self.assertEqual((after["free_atoms"], after["held_atoms"]), (group["free_atoms"], 0))
+
+    async def test_late_commands_share_one_result_after_refusal_timeout(self):
+        async with self.delayed_refusal(timeout=True) as send:
+            await send(2, "tr_raw")
+            await send(2)
+            await send(3)
+            self.ctx.transcriber.transcribe.assert_not_awaited()
+        self.check_one(self.message(-10))
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+        self.assertEqual((await self.db.money_balance("user", 3))["free_atoms"], to_atoms(1000))
+
+    async def save_during_refusal(self):
+        model = self.ctx.config.model()
+        job = await self.db.create_job(-10, 1, 15, "file", "file", model.alias, model.provider_model)
+        await self.db.complete_paid_job(job, TEXT, 0, 3)
+        await self.db.db.execute("UPDATE transcription_jobs SET formatted_transcript=?,formatter_signature=? WHERE id=?",
+                                 ("Formatted", self.ctx.config.formatter.signature, job))
+        await self.db.db.commit()
+
+    async def test_late_raw_uses_new_cache_without_inheriting_first_variant(self):
+        self.ctx.config = replace(self.ctx.config, formatter=FormatterConfig(True, "p", {"p": "test/model"}))
+        async with self.delayed_refusal() as send:
+            await send(2, "tr_raw")
+            await self.save_during_refusal()
+        self.check_one(self.message(-10))
+        self.download_mock.assert_not_called()
+        self.ctx.transcriber.transcribe.assert_not_awaited()
+
+    async def test_late_request_rechecks_access_before_reading_new_cache(self):
+        async with self.delayed_refusal() as send:
+            await send(2)
+            await self.save_during_refusal()
+            self.assertTrue(await self.db.revoke_group(-10, 1))
+        self.check_one(self.message(-10), "Не удалось распознать голосовое сообщение.")
+        self.ctx.transcriber.transcribe.assert_not_awaited()
+
+    async def test_late_request_rechecks_balance_after_refusal(self):
+        async with self.delayed_refusal() as send:
+            await send(2)
+            await self.db.adjust_money("empty-2", "user", 2, "1000", admin_id=1, period_only=True, debit=True)
+        self.check_one(self.message(-10), "Не удалось распознать голосовое сообщение.")
+        self.download_mock.assert_not_called()
+        self.assertEqual((await self.db.daily_statistics()).states, {})
+
+    async def test_late_request_cannot_retry_after_reservation_or_uncertain_payment(self):
+        self.ctx.audio_preparer = AsyncMock(side_effect=AudioError("PRIVATE"))
+        async with self.delayed_refusal(empty=False) as send:
+            await send(2)
+        self.assertEqual(self.session.calls, [])
+        self.ctx.transcriber.transcribe.assert_not_awaited()
+        self.ctx.audio_preparer = prepare_synthetic_audio
+        self.ctx.transcriber.transcribe.side_effect = ProviderCallError("PRIVATE", sent=True)
+        async with self.delayed_refusal(empty=False) as send:
+            await send(2)
+        self.assertEqual(self.session.calls, [])
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+        rows = await (await self.db.db.execute(
+            "SELECT subject_id,state FROM financial_calls ORDER BY rowid")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(1, "not-sent"), (1, "unknown")])
+
+    async def test_revoked_late_extended_request_cannot_add_a_formatted_reply(self):
+        self.ctx.config = replace(self.ctx.config, formatter=FormatterConfig(True, "p", {"p": "test/model"}))
+        await self.db.set_extended_audio(2, True, 1)
+        async with self.delayed_refusal() as send:
+            await send(2, "trf")
+            await send(3, "tr_raw")
+            await self.save_during_refusal()
+            await self.db.set_extended_audio(2, False, 1)
+        self.check_one(self.message(-10))
+        self.ctx.transcriber.transcribe.assert_not_awaited()
+
+    async def test_late_auto_rechecks_group_setting_before_new_cache(self):
+        async with self.delayed_refusal() as send:
+            await send(1, "voice")
+            await self.save_during_refusal()
+            await self.db.set_group_auto(-10, False)
+        self.assertEqual(self.session.calls, [])
+        self.ctx.transcriber.transcribe.assert_not_awaited()
+
+    async def test_late_request_obeys_own_rate_limit(self):
+        self.ctx.config = replace(self.ctx.config, budget=replace(self.limits, requests_per_minute_user=1))
+        earlier = self.message(-10, "earlier")
+        await self.concurrent_manual(earlier, (2,))
+        self.check_one(earlier)
+        async with self.delayed_refusal() as send:
+            await send(2)
+        self.check_one(self.message(-10), "Не удалось распознать голосовое сообщение.")
+        self.ctx.transcriber.transcribe.assert_awaited_once()
+        self.assertEqual((await self.db.daily_statistics()).states, {"settled": 1})
+
+    @asynccontextmanager
+    async def interrupt_recheck(self, index, change):
+        """Pause the selected group lookup after the first refusal, before reading its row."""
+        original = self.db.get_group
+        remaining = None
+
+        async def lookup(*args, **kwargs):
+            nonlocal remaining
+            if remaining:
+                remaining -= 1
+                if remaining == 0:
+                    await change(send)
+            return await original(*args, **kwargs)
+
+        with patch.object(self.db, "get_group", side_effect=lookup):
+            async with self.delayed_refusal() as send:
+                yield send
+                remaining = index
+        self.assertEqual(remaining, 0)
+
+    async def check_no_spending(self):
+        self.download_mock.assert_not_called()
+        self.ctx.transcriber.transcribe.assert_not_awaited()
+        self.assertEqual((await self.db.daily_statistics()).states, {})
+        self.assertEqual((await (await self.db.db.execute("SELECT COUNT(*) FROM money_reservations")).fetchone())[0], 0)
+
+    async def test_revoke_after_first_recheck_blocks_new_cache(self):
+        async def change(send):
+            self.assertTrue(await self.db.revoke_group(-10, 1))
+            await self.save_during_refusal()
+
+        async with self.interrupt_recheck(2, change) as send:
+            await send(2)
+            await send(3)
+        self.check_one(self.message(-10), "Не удалось распознать голосовое сообщение.")
+        await self.check_no_spending()
+
+    async def test_arrival_during_recheck_cannot_read_cache_after_revoke(self):
+        async def change(send):
+            await send(3)
+            self.assertTrue(await self.db.revoke_group(-10, 1))
+            await self.save_during_refusal()
+
+        async with self.interrupt_recheck(1, change) as send:
+            await send(2)
+        self.check_one(self.message(-10), "Не удалось распознать голосовое сообщение.")
+        await self.check_no_spending()
+
+    async def test_access_and_cache_share_one_snapshot(self):
+        original = self.db.cached_transcript
+        armed = False
+
+        async def lookup(*args, **kwargs):
+            nonlocal armed
+            if armed:
+                armed = False
+                self.assertTrue(await self.db.revoke_group(-10, 1))
+                await self.save_during_refusal()
+            return await original(*args, **kwargs)
+
+        with patch.object(self.db, "cached_transcript", side_effect=lookup):
+            async with self.delayed_refusal() as send:
+                await send(2)
+                armed = True
+        self.assertFalse(armed)
+        self.check_one(self.message(-10), "Не удалось распознать голосовое сообщение.")
+        await self.check_no_spending()
+
+    async def test_extended_revoked_between_rechecks_leaves_only_raw(self):
+        self.ctx.config = replace(self.ctx.config, formatter=FormatterConfig(True, "p", {"p": "test/model"}))
+        await self.db.set_extended_audio(2, True, 1)
+
+        async def change(send):
+            self.assertTrue(await self.db.set_extended_audio(2, False, 1))
+            await self.save_during_refusal()
+
+        async with self.interrupt_recheck(2, change) as send:
+            await send(2, "trf")
+            await send(3, "tr_raw")
+        self.check_one(self.message(-10))
+        await self.check_no_spending()
+
+    async def check_changed_auto_model(self, commands):
+        async def change(send):
+            await self.db.set_group_model(-10, "whisper_large")
+            await self.db.adjust_money("empty-2", "user", 2, "1000", admin_id=1, period_only=True, debit=True)
+
+        async with self.interrupt_recheck(2, change) as send:
+            for command in commands:
+                await send(2, command)
+        self.check_one(self.message(-10), "Не удалось распознать голосовое сообщение.")
+        await self.check_no_spending()
+
+    async def test_model_changed_between_rechecks_auto_first(self):
+        await self.check_changed_auto_model(("voice", "tr"))
+
+    async def test_model_changed_between_rechecks_manual_first(self):
+        await self.check_changed_auto_model(("tr", "voice"))
+
+    async def test_model_changed_at_auto_reservation(self):
+        original = self.db.reserve_financial_call
+
+        async def reserve(**kwargs):
+            if kwargs["require_auto"]:
+                await self.db.set_group_model(-10, "whisper_large")
+            return await original(**kwargs)
+
+        with patch.object(self.db, "reserve_financial_call", side_effect=reserve):
+            async with self.delayed_refusal() as send:
+                await send(1, "voice")
+        self.assertEqual((await self.db.get_group(-10)).default_model, "whisper_large")
+        self.assertEqual(self.session.calls, [])
+        await self.check_no_spending()
+
+    async def test_revocation_during_raw_delivery_blocks_joined_formatted_copy(self):
+        self.ctx.config = replace(self.ctx.config, formatter=FormatterConfig(True, "p", {"p": "test/model"}))
+        await self.db.set_extended_audio(2, True, 1)
+        original = self.session.make_request
+
+        async def revoke(bot, method, **kwargs):
+            if isinstance(method, SendMessage) and method.text == TEXT:
+                await send(2, "trf")
+                self.assertTrue(await self.db.set_extended_audio(2, False, 1))
+            return await original(bot, method, **kwargs)
+
+        with patch.object(self.session, "make_request", side_effect=revoke):
+            async with self.delayed_refusal() as send:
+                await send(3, "tr_raw")
+                await self.save_during_refusal()
+        self.check_one(self.message(-10))
+        await self.check_no_spending()
+
+    async def test_authorized_join_during_variant_check_can_request_formatted_copy(self):
+        self.ctx.config = replace(self.ctx.config, formatter=FormatterConfig(True, "p", {"p": "test/model"}))
+        await self.db.set_extended_audio(2, True, 1)
+        original = self.db.extended_audio_allowed
+        joined = False
+
+        async def lookup(*args, **kwargs):
+            nonlocal joined
+            if self.session.calls and self.session.calls[-1].text == TEXT and not joined:
+                joined = True
+                self.assertTrue(await self.db.set_extended_audio(2, False, 1))
+                await send(3)
+            return await original(*args, **kwargs)
+
+        with patch.object(self.db, "extended_audio_allowed", side_effect=lookup):
+            async with self.delayed_refusal() as send:
+                await send(3, "tr_raw")
+                await send(2, "trf")
+                await self.save_during_refusal()
+        self.assertTrue(joined)
+        self.assertEqual([call.text for call in self.session.calls], [TEXT, "Formatted"])
+        await self.check_no_spending()
